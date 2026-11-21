@@ -17,7 +17,11 @@ directly, so you don't need a database, a running server or Python.
 - **Builder:** scaffold a module, model, views and access rows. It prints a dry-run plan with diffs
   and writes only with `--apply`.
 
-Requires Node.js 20 or newer. No dependencies.
+Requires Node.js 20 or newer. No Node.js dependencies. A Python 3.9+
+interpreter is optional: when one is on `PATH`, the model index is built with
+Python's own `ast`, which is exact about docstrings, continued strings and nested
+classes; without one the built-in scanner runs unchanged (see
+[Python index backend](#python-index-backend)).
 
 ## Install
 
@@ -41,11 +45,44 @@ Roots are discovered under `--base` (default `$ODOO_DC_BASE`, else the current d
 choose them yourself, pass `--addons <dir>` (repeatable) or set `$ODOO_DC_ADDONS` (colon list).
 Output is JSON on stdout; errors are one JSON object on stderr with exit code 1 (2 for usage errors).
 
+## Error traces
+
+A failed run prints one JSON error line on stderr. `--trace` (or `ODOO_DC_TRACE=1`) adds a `trace`
+object — id, phase, command, args, base, roots, backend, cause chain, stack — and
+`ODOO_DC_TRACE_FILE=<file>` appends every failure as one JSON line. Exit codes and the default
+error line are unchanged.
+
+## Python index backend
+
+`pymodel`, `pymethod`, `callers`, `dupes`, `similar` and `modelflows` read a
+Python index. It is built by `python/odoo_dc_ast.py` (real `ast`) when a Python
+3.9+ interpreter is available, and by the in-process scanner otherwise. Every
+payload carries `stats.backend` (`ast` or `js`) and `stats.backendNote`.
+
+```sh
+odoo-dc doctor                 # pythonIndex: available, interpreter, workers, last build
+odoo-dc pymodel sale.order     # stats.backend: "ast"
+odoo-dc pymodel sale.order --no-python-ast   # force the scanner
+ODOO_DC_PYTHON=/usr/bin/python3.11 odoo-dc pymodel sale.order
+```
+
+- A file that Python cannot parse (Python 2 syntax) is counted in
+  `stats.failedFiles`; the rest of the index is still built.
+- A missing interpreter, a timeout or a bad answer falls back to the scanner for
+  the whole build, never mixing the two.
+- The persisted index is keyed by backend, so an `ast` build and a scanner build
+  never share a cache file.
+- `--python-ast-workers` (default 4) sets how many sidecar processes parse the
+  file list in parallel.
+- Exit codes and output formats are unchanged.
+
 ## Commands
 
 ```text
 odoo-dc <command> [args] [--root <label|path|all>] [--addons <path>]... [--base <dir>] [--limit n] [--refresh]
         [--format brief|json|compact] [--fields a,b] [--no-meta] [--include-data] [--no-cache]
+        [--no-python-ast] [--python-bin <path>] [--python-ast-workers n]
+        [--trace]
         [--db <name>] [--installed <file>] [--installed-only] [--module <glob>]
 
 Lookup commands (read-only, JSON on stdout unless --format brief):
@@ -70,6 +107,9 @@ Lookup commands (read-only, JSON on stdout unless --format brief):
   dupes [--modules a,b] [--model m] [--threshold 0.75] [--min-lines 8] [--min-tokens 12] [--limit 40]
                                  near-duplicate method bodies across modules (glob modules, e.g.
                                  imt_*), clustered by body similarity
+  errors [query] [--type UserError] [--model m] [--limit n]
+                                 trace Odoo error messages: raise UserError/ValidationError/AccessError/...
+                                 with the model, method, file and line that raise them
   similar <model.method> [--threshold 0.5] [--limit 10]
                                  the methods closest to one method (also accepts "<model> <method>")
   access [query] [--type group|model|artifact]
@@ -100,7 +140,7 @@ Search scope: `search` and `actions` search every addons root of the workspace b
 each hit with `rootId`/`rootLabel` (brief adds the root as a last column); `--root <text>` pins one
 collection and `--scope root` restores the single-root answer.
 Install state: the index is built from source, so uninstalled modules otherwise look live. --db <name>
-reads the installed module list (ir_module_module.state='installed') through psql; --installed <file>
+runs one read-only select on ir_module_module through psql (-X, session default_transaction_read_only=on); --installed <file>
 reads one module name per line (offline, or without psql); --installed-only drops hits whose module is
 known-uninstalled. Rows then carry installed: true|false|null, where null means unknown state and the
 row is kept. $ODOO_DC_DB / $ODOO_DC_INSTALLED are the fallbacks, $ODOO_DC_PSQL picks the psql binary;

@@ -12,6 +12,8 @@
  * `warnings` / `truncated` / `errors` fields instead.
  */
 import { execFileSync } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+import { buildTrace, createTraceId, formatTraceLine } from '../lib/error_trace.js';
 import { readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -19,6 +21,7 @@ import { CONSOLE_VERSION, EngineError, createEngine } from '../lib/engine.js';
 import { BUILDER_BOOL_FLAGS, BUILDER_USAGE, builderBrief, isBuilderCommand, runBuilder } from './build.mjs';
 
 const USAGE = `odoo-dc <command> [args] [--root <label|path|all>] [--addons <path>]... [--base <dir>] [--limit n] [--refresh] [--format brief|json|compact] [--fields a,b] [--include-data] [--no-cache]
+        [--no-python-ast] [--python-bin <path>] [--python-ast-workers n]
 
 Lookup commands (read-only, JSON on stdout unless --format brief):
   roots                          list detected addons roots
@@ -88,8 +91,11 @@ Roots default to discovery under --base (default $ODOO_DC_BASE, else the current
 per-item meta:false), so output only carries the answer.
 --out file writes to a file. compose/impact merge at most 400 views per query; the payload sets
 capped=true and impact warns when the cap (or the 200-child related list) truncates.
-Install state: --db <name> reads installed modules through psql
-(ir_module_module.state='installed'); --installed <file> reads a one-module-per-line list
+Errors: --trace (or ODOO_DC_TRACE=1) adds a \`trace\` object to the stderr error: trace id,
+phase, command, args, backend, cause chain and stack. ODOO_DC_TRACE_FILE=<file> appends every
+failure as one JSON line, for later inspection. The default error line is unchanged.
+Install state: --db <name> runs ONE read-only select on ir_module_module through psql
+(psql -X, session default_transaction_read_only=on, statement_timeout 5s); --installed <file> reads a one-module-per-line list
 (offline); --installed-only drops rows whose module is known-uninstalled. Env fallbacks:
 ODOO_DC_DB, ODOO_DC_INSTALLED, ODOO_DC_PSQL (psql binary, default "psql"). A psql failure is a
 warning in the result's "installed" block, never exit 1; doctor reports the same block.
@@ -104,13 +110,13 @@ ${BUILDER_USAGE}`;
 const READ_ACTIONS = new Set([
   'roots', 'index', 'file', 'module', 'report', 'pyindex', 'pymethod', 'pymodel', 'fields',
   'search', 'compose', 'related', 'inheritors', 'flows', 'modelflows', 'actions', 'action', 'xpath', 'xpathbase', 'secindex', 'sectrace',
-  'callers', 'dupes', 'similar',
+  'callers', 'dupes', 'similar', 'pybackend', 'errsearch',
 ]);
 
 /** Commands of the `runCommand` switch. Checked before any engine work so a typo is exit 2. */
 const COMMANDS = new Set([
   'roots', 'doctor', 'search', 'view', 'compose', 'related', 'impact', 'actions', 'action',
-  'field', 'pysearch', 'pymodel', 'pymethod', 'callers', 'dupes', 'similar', 'access', 'group',
+  'field', 'pysearch', 'pymodel', 'pymethod', 'errors', 'callers', 'dupes', 'similar', 'access', 'group',
   'acl', 'gate', 'get',
 ]);
 
@@ -174,7 +180,7 @@ const permText = (p) => (p ? `${p.read ? 'R' : '-'}${p.write ? 'W' : '-'}${p.cre
 function parseArgs(argv) {
   const pos = [];
   const flags = new Map();
-  const bool = new Set(['refresh', 'all', 'full', 'help', 'no-cache', 'include-data', 'prune', 'schema', 'no-meta', 'installed-only', ...BUILDER_BOOL_FLAGS]);
+  const bool = new Set(['refresh', 'all', 'full', 'help', 'no-cache', 'include-data', 'prune', 'schema', 'no-meta', 'installed-only', 'no-python-ast', 'trace', ...BUILDER_BOOL_FLAGS]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg.startsWith('--')) {
@@ -400,10 +406,22 @@ function parseModuleLines(text) {
  * @returns {string[]} installed module names, ordered by name.
  */
 function psqlInstalledModules(db, binary) {
-  const fromPsql = execFileSync(binary, ['-X', '-q', '-t', '-A', '-d', db, '-c', "select name from ir_module_module where state='installed' order by name"], {
+  // Read-only by construction:
+  //  - `-X` skips ~/.psqlrc, which can contain arbitrary commands;
+  //  - the statement is one constant SELECT (no interpolation, db name is argv);
+  //  - PGOPTIONS makes the session read-only and bounds it in time, so even a
+  //    mistake below this line cannot write to the database.
+  const fromPsql = execFileSync(binary, [
+    '-X', '-q', '-t', '-A', '-v', 'ON_ERROR_STOP=1', '-d', db,
+    '-c', "select name from ir_module_module where state='installed' order by name",
+  ], {
     encoding: 'utf8',
     timeout: 15_000,
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      PGOPTIONS: ['-c default_transaction_read_only=on', "-c statement_timeout=5000", process.env.PGOPTIONS ?? ''].filter(Boolean).join(' '),
+    },
   });
   return parseModuleLines(fromPsql);
 }
@@ -874,6 +892,14 @@ function toBrief(cmd, r, flags = new Map()) {
     const filteredLine = installedFilterLine(r.filtered);
     if (filteredLine !== null) lines.push(filteredLine);
     for (const w of r.warnings ?? []) lines.push(`WARNING ${w}`);
+  } else if (cmd === 'errors') {
+    const items = r.items ?? [];
+    lines.push(`${r.total ?? items.length} raise statement${(r.total ?? items.length) === 1 ? '' : 's'}${r.truncated ? ` (showing ${items.length})` : ''}  backend ${r.backend ?? '?'}`);
+    for (const item of items.slice(0, limit)) {
+      lines.push(`  ${item.exception || '(re-raise)'}\t${item.model}.${item.method}\t${item.file}:${item.line}\t${item.message || '-'}${item.translated ? '  [translated]' : ''}`);
+    }
+    if (items.length > limit) lines.push(`  ${hiddenHint(items.length - limit, 'raise --limit')}`);
+    for (const w of r.warnings ?? []) lines.push(`WARNING ${w}`);
   } else if (cmd === 'callers') {
     const counts = r.counts ?? {};
     const items = r.items ?? [];
@@ -1103,6 +1129,15 @@ async function doctorReport(engine, roots, base, flags = new Map(), installed = 
   if (totals.skippedData > 0) warnings.push(`${totals.skippedData} data/demo XML file(s) are outside the view index; views declared there read as unknown-view`);
   if (!cache.enabled) warnings.push('the disk cache is off; every run rebuilds the index');
   // G2: install state is optional, but doctor is where a missing filter must be visible.
+  // Probe the optional AST backend so `doctor` answers "will Python mode use ast?"
+  // without building a 30 MB index.
+  let pythonIndex = { configured: engine.state.options.pythonAst !== false, bin: engine.state.options.pythonBin, workers: engine.state.options.pythonAstWorkers };
+  try {
+    pythonIndex = await get(engine, 'action=pybackend');
+  } catch {
+    // A probe failure is reported, never fatal.
+    pythonIndex = { ...pythonIndex, available: false, reason: 'probe-failed' };
+  }
   const installedBlock = installed?.block ?? { source: null, db: null, file: null, count: 0, error: null };
   if (installedBlock.source === null) warnings.push('install state unknown; pass --db <name> or --installed <file>');
   else if (installed?.warning !== null) warnings.push(installed.warning);
@@ -1122,6 +1157,7 @@ async function doctorReport(engine, roots, base, flags = new Map(), installed = 
     totals,
     cache: { ...cache, pruned },
     installed: installedBlock,
+    pythonIndex,
     warnings,
   };
 }
@@ -1249,6 +1285,9 @@ function batchArgv(item) {
     case 'callers':
       push(item.model);
       push(item.name);
+      break;
+    case 'errors':
+      push(item.query ?? item.q);
       break;
     case 'similar':
       push(item.model);
@@ -1381,16 +1420,33 @@ async function main() {
   const addons = [...(flags.get('addons') ?? []), ...(process.env.ODOO_DC_ADDONS ?? '').split(':').filter(Boolean)].map((p) => resolve(p));
   // G2: resolve install state before the engine so every action annotates rows.
   const installed = resolveInstalled(flags);
-  const engine = createEngine({ base, roots: addons, diskCache: !flags.has('no-cache'), includeData: flags.has('include-data'), installedModules: installed.modules });
+  const pythonWorkers = Number.parseInt(one('python-ast-workers') ?? '', 10);
+  const engine = createEngine({
+    base,
+    roots: addons,
+    diskCache: !flags.has('no-cache'),
+    includeData: flags.has('include-data'),
+    installedModules: installed.modules,
+    pythonAst: !flags.has('no-python-ast'),
+    ...(one('python-bin') !== undefined ? { pythonBin: one('python-bin') } : {}),
+    ...(Number.isFinite(pythonWorkers) && pythonWorkers > 0 ? { pythonAstWorkers: pythonWorkers } : {}),
+  });
   const [cmd, ...args] = pos;
+  traceState.command = cmd;
+  traceState.args = args;
+  traceState.base = base;
+  traceState.engine = engine;
+  traceState.installed = installed;
   if (cmd === 'batch') {
     if (flags.has('schema')) {
       process.stdout.write(`${JSON.stringify(BATCH_SCHEMA, null, 2)}\n`);
       return undefined;
     }
+    traceState.phase = 'cli:batch';
     await runBatch(engine, base, flags, installed);
     return undefined;
   }
+  traceState.phase = `cli:run:${cmd}`;
   return runCommand(engine, base, cmd, args, flags, installed);
 }
 
@@ -1553,6 +1609,10 @@ async function runCommand(engine, base, cmd, args, flags, installed = null) {
       return wrap(filterPymodel(payload, one('module')));
     }
     case 'pymethod': need(2, '<model> <name>'); return wrap(await get(engine, `action=pymethod&${r}&model=${enc(args[0])}&name=${enc(args[1])}${one('step') ? `&step=${enc(one('step'))}` : ''}`));
+    case 'errors': {
+      const query = args.join(' ').trim();
+      return wrap(await get(engine, `action=errsearch&${r}${qp('q', query)}${qp('type', one('type'))}${qp('model', one('model'))}${limit}${scopeParam}`));
+    }
     case 'callers': {
       need(1, '<method> (or <model> <method>)');
       const [model, name] = args.length >= 2 ? [args[0], args[1]] : [undefined, args[0]];
@@ -1592,6 +1652,49 @@ function wantsBrief() {
 /** Flags of the current invocation; the brief renderer needs `--limit`/`--module`. */
 let cliFlags = new Map();
 
+/**
+ * What the failure trace can report: the command, its inputs, the pipeline
+ * stage it reached, and the backend that was in use. Filled in by `main`.
+ */
+const traceState = {
+  startedAt: Date.now(),
+  command: null,
+  args: [],
+  phase: 'cli:start',
+  base: null,
+  engine: null,
+  installed: null,
+};
+
+/** Snapshot the backend diagnostics of the engine, when it was created. */
+function backendSnapshot() {
+  const state = traceState.engine?.state;
+  if (state === undefined || state === null) return null;
+  const status = state.pythonAstStatus ?? null;
+  return {
+    python: status?.backend ?? (state.options.pythonAst === false ? 'js' : 'not-built'),
+    pythonVersion: status?.python ?? '',
+    note: status?.note ?? '',
+    cacheDir: state.options.cacheDir ?? null,
+  };
+}
+
+/** Root labels of the current engine, when it exists. */
+function rootLabels() {
+  try {
+    return (traceState.engine?.roots() ?? []).map((root) => root.label ?? root.path);
+  } catch {
+    return [];
+  }
+}
+
+/** Warnings collected before the failure: install state first. */
+function traceWarnings() {
+  const out = [];
+  if (traceState.installed?.warning) out.push(traceState.installed.warning);
+  return out;
+}
+
 // A closed pipe (`| head`) is the reader's choice, not a failure.
 process.stdout.on('error', (error) => {
   if (error.code === 'EPIPE') process.exit(0);
@@ -1610,6 +1713,33 @@ main().then((out) => {
     process.stdout.write(`${JSON.stringify({ wrote: target, bytes: text.length })}\n`);
   } else process.stdout.write(text);
 }).catch((error) => {
-  process.stderr.write(`${JSON.stringify({ error: error.code ?? 'failed', message: error.message, status: error.status, ...(error.details ?? {}) })}\n`);
+  // `--trace` / ODOO_DC_TRACE=1 adds one `trace` object; ODOO_DC_TRACE_FILE
+  // appends every failure as one JSON line. Neither changes the error contract
+  // or the exit code, and a broken trace file never hides the original error.
+  const traceWanted = cliFlags.has('trace') || /^(1|true|yes)$/i.test(process.env.ODOO_DC_TRACE ?? '');
+  const traceFile = typeof process.env.ODOO_DC_TRACE_FILE === 'string' ? process.env.ODOO_DC_TRACE_FILE : '';
+  const payload = { error: error.code ?? 'failed', message: error.message, status: error.status, ...(error.details ?? {}) };
+  if (traceWanted || traceFile.length > 0) {
+    const trace = buildTrace(error, {
+      elapsedMs: Date.now() - traceState.startedAt,
+      command: traceState.command,
+      args: traceState.args,
+      phase: traceState.phase,
+      base: traceState.base,
+      roots: rootLabels(),
+      backend: backendSnapshot(),
+      warnings: traceWarnings(),
+      stack: true,
+    });
+    if (traceFile.length > 0) {
+      try {
+        appendFileSync(traceFile, formatTraceLine(trace));
+      } catch {
+        // A trace file that cannot be written must not replace the real error.
+      }
+    }
+    if (traceWanted) payload.trace = trace;
+  }
+  process.stderr.write(`${JSON.stringify(payload)}\n`);
   process.exitCode = NOT_FOUND_CODES.has(error.code) ? 3 : error.exitCode ?? 1;
 });
