@@ -46,7 +46,7 @@ Lookup commands (read-only, JSON on stdout unless --format brief):
                                  model filter.
   dupes [--modules a,b] [--model m] [--threshold 0.75] [--min-lines 8] [--min-tokens 12] [--limit 40]
                                  near-duplicate method bodies (token shingles); --modules takes
-                                 globs ("imt_*")
+                                 globs ("sale_*")
   similar <model.method> [--threshold 0.5] [--limit 10]
                                  methods closest to one method (also "<model> <method>")
   access [query] [--type group|model|artifact]
@@ -165,7 +165,7 @@ const BATCH_SCHEMA = {
     step: 'pymethod: override-chain step',
     maxMethods: 'field: max analysed methods (max-methods is an alias)',
     maxFiles: 'field: max view files (max-files is an alias)',
-    modules: 'dupes: comma list of module globs (imt_*); module is the alias',
+    modules: 'dupes: comma list of module globs (sale_*); module is the alias',
     module: 'pymodel, field, pysearch, lint: module glob filter (alias of modules here)',
     threshold: 'dupes, similar: similarity threshold (0.2…1)',
     minLines: 'dupes: minimum body line count (min-lines is an alias)',

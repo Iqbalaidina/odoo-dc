@@ -114,7 +114,7 @@ Lookup commands (read-only, JSON on stdout unless --format brief):
                                  calls, server actions   (one arg = method only, no model filter)
   dupes [--modules a,b] [--model m] [--threshold 0.75] [--min-lines 8] [--min-tokens 12] [--limit 40]
                                  near-duplicate method bodies across modules (glob modules, e.g.
-                                 imt_*), clustered by body similarity
+                                 sale_*), clustered by body similarity
   errors [query] [--type UserError] [--model m] [--limit n]
                                  trace Odoo error messages: raise UserError/ValidationError/AccessError/...
                                  with the model, method, file and line that raise them
@@ -154,7 +154,7 @@ known-uninstalled. Rows then carry installed: true|false|null, where null means 
 row is kept. $ODOO_DC_DB / $ODOO_DC_INSTALLED are the fallbacks, $ODOO_DC_PSQL picks the psql binary;
 a failing psql is a warning, never a failed run, and doctor reports installed {source, db, file, count, error}.
 --module <glob[,glob]> (pymodel, field, pysearch) keeps only rows whose defining module matches the glob
-(imt_*); a field defined in several modules is kept when any definer matches.
+(sale_*); a field defined in several modules is kept when any definer matches.
 --format brief prints one line per hit (search, actions, pysearch) or a short text report
 (view, related, pymethod, pymodel, impact, field, group, acl, gate, builder). --fields a,b projects
 the top-level JSON keys (also per batch item, not applied to brief text); --no-meta drops the global
@@ -182,8 +182,8 @@ XML `<button type="object">` / `<function>` calls, and `ir.actions.server` code.
 the counts and one row per caller:
 
 ```text
-imt.mro.report.service.get_kpi  1 python (1 uncertain)  0 views  0 server actions
-  python?  imt_mro_life.report.imt.mro.part.life.xlsx._build_quality_sheet  imt_mro_life/report/part_life_xlsx.py:358
+sale.report.service.get_kpi  1 python (1 uncertain)  0 views  0 server actions
+  python?  sale.report.sale.order.xlsx._build_quality_sheet  sale/report/sale_order_xlsx.py:358
 ```
 
 A python caller whose receiver is a local variable (`service.get_kpi(`) cannot be tied to the model
@@ -195,14 +195,14 @@ warning.
 
 `dupes` clusters method bodies whose token signatures are similar (Jaccard over a bottom-48 minhash of
 5-gram token hashes, `--threshold 0.75` by default), so copied-and-pasted blocks across modules surface
-without grep. `--modules imt_*` limits the scan, `--model` restricts the reported clusters to those
+without grep. `--modules sale_*` limits the scan, `--model` restricts the reported clusters to those
 containing a method of that model, and `--min-lines` / `--min-tokens` ignore small bodies:
 
 ```text
-dupes  1.00  3 methods  (imt.daily.blast, imt.daily.drill, imt.mro.part.usage)
-  imt.mro.part.usage._next_name   imt_mro_life/models/part_usage.py:334        8 lines
-  imt.daily.blast._next_name      imt_production/models/daily_blast.py:60      8 lines
-  imt.daily.drill._next_name      imt_production/models/daily_drill.py:125    8 lines
+dupes  1.00  3 methods  (sale.order.line, stock.move, stock.picking)
+  sale.order.line._next_name   sale/models/sale_order_line.py:334   8 lines
+  stock.move._next_name        stock/models/stock_move.py:60       8 lines
+  stock.picking._next_name     stock/models/stock_picking.py:125   8 lines
 ```
 
 `similar <model.method>` lists the nearest methods to one method instead of clustering the whole tree:
