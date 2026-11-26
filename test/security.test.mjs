@@ -189,7 +189,6 @@ test('traceArtifact: menu chain, action model, reach and gate-without-read', () 
   assert.equal(view.reach.length, 0, 'node groups do not drive the owner-level reach');
   assert.equal(view.nodeReach.length, 1);
   assert.equal(traceArtifact(index, 'missing').error, 'unknown-artifact');
-  // remove every read ACL: the gate leads nowhere
   index.acl.length = 0;
   assert.ok(traceArtifact(index, 'lib.menu_books').warnings.some((w) => w.code === 'gate-without-read'));
 });

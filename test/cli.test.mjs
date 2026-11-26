@@ -1,8 +1,3 @@
-/**
- * CLI checks: runs cli/odoo-dc.mjs as a child process against a throwaway
- * addons tree. Covers output shape, exit codes, that lookup commands never write,
- * and that the builder commands write only with --apply.
- */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -23,7 +18,6 @@ before(() => {
   writeFileSync(join(addons, 'acme', '__manifest__.py'), "{'name': 'Acme', 'depends': []}\n");
   mkdirSync(join(addons, 'acme', 'models'), { recursive: true });
   writeFileSync(join(addons, 'acme', 'models', 'thing.py'), `from odoo import models, fields, api
-
 
 class Thing(models.Model):
     _name = 'acme.thing'
@@ -155,8 +149,6 @@ test('field: definition, views and read/write/depends methods', () => {
 test('--format brief gives one line per hit and rejects unknown formats', () => {
   const r = run('search', 'res.partner form', '--format', 'brief');
   assert.equal(r.code, 0);
-  // A workspace-scoped search tags every hit with its root, so the row is
-  // xmlId, model, type, file:line, root (the last column is the root badge).
   const lines = r.out.trim().split('\n');
   assert.ok(lines.length >= 2, r.out);
   assert.ok(lines.every((l) => l.split('\t').length === 5), r.out);
@@ -215,8 +207,6 @@ test('access commands: search, group, acl and gate traces (read-only, json and b
   assert.equal(readFileSync(join(addons, 'acme', 'security', 'security.xml'), 'utf8'), before, 'read-only');
 });
 
-// ---- 2026-11-13 improvement pass: batch projection, external writers, filters, type chains.
-
 test('192. batch: per-item fields, meta:false, schema contract and unknown-key hint', () => {
   const schema = JSON.parse(run('batch', '--schema').out);
   assert.equal(schema.readOnly, true);
@@ -250,7 +240,6 @@ test('194. pymodel --format brief lists fields and methods grouped by module', (
   const r = run('pymodel', 'acme.thing', '--format', 'brief');
   assert.equal(r.code, 0);
   assert.match(r.out, /^acme\.thing\s+\d+ fields/);
-  // G7: the brief groups by defining module instead of one flat list.
   assert.match(r.out, /fields by module:/);
   assert.match(r.out, /methods by module:/);
   assert.match(r.out, /acme \(\d+\): .*action_reset/);
@@ -259,7 +248,6 @@ test('194. pymodel --format brief lists fields and methods grouped by module', (
 test('195. field reports writers from other models (externalWriters)', () => {
   mkdirSync(join(addons, 'acme', 'models'), { recursive: true });
   writeFileSync(join(addons, 'acme', 'models', 'usage.py'), `from odoo import models, fields
-
 
 class Usage(models.Model):
     _name = 'acme.usage'
@@ -312,8 +300,6 @@ test('198. extension view type resolves through a chain of extensions', () => {
   assert.ok(impact.allInheritors.some((v) => v.xmlId === 'acme.form_x2'));
 });
 
-// ---- Builder (the only writing commands): dry-run by default, --apply writes, never overwrites.
-
 function runIn(root, ...args) {
   const r = spawnSync(process.execPath, [CLI, '--addons', root, '--base', base, '--odoo-version', '15', ...args], { encoding: 'utf8', env: { ...process.env, ODOO_DC_CACHE: '0' } });
   return { code: r.status, out: r.stdout, err: r.stderr, json: () => JSON.parse(r.stdout) };
@@ -345,7 +331,6 @@ test('builder: module new / model new / view new / access add, dry-run then --ap
     assert.match(readFileSync(join(root, 'library', 'security', 'ir.model.access.csv'), 'utf8'), /model_library_book,base\.group_user,1,1,1,0/);
     assert.match(readFileSync(join(root, 'library', '__manifest__.py.bak'), 'utf8'), /'data': \[\n {4}\],/, '.bak keeps the previous manifest');
 
-    // The module is now found without --into; the model exists in the fresh index, so a second model new refuses.
     const dup = runIn(root, 'model', 'new', 'library', 'library.book', '--field', 'name:char');
     assert.equal(dup.code, 1);
     assert.match(JSON.parse(dup.err).message, /model-exists|file-exists/);

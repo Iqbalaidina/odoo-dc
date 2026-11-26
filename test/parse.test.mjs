@@ -1,11 +1,3 @@
-// Tests for the tolerant Odoo view XML parser (lib/parse.js).
-//
-// Run from the plugin root:
-//   node --test test/parse.test.mjs
-//
-// The corpus tests are opt-in: set ODOO_DC_CORPUS to an Odoo checkout (the folder
-// holding `odoo/addons`, optionally `custom-addons`). They are skipped otherwise.
-
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -17,11 +9,6 @@ const REPO_ROOT = process.env.ODOO_DC_CORPUS ?? '';
 const CORE_ADDONS = path.join(REPO_ROOT, 'odoo', 'addons');
 const CUSTOM_ADDONS = path.join(REPO_ROOT, 'custom-addons');
 
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
-
-// NOTE: line numbers used by the "line" test below are pinned to this fixture.
 const FORM_FILE = `<?xml version="1.0"?>
 <odoo><data>
     <record id="view_event_form" model="ir.ui.view">
@@ -85,10 +72,6 @@ function treeHeight(node) {
   return 1 + Math.max(...node.children.map(treeHeight));
 }
 
-// ---------------------------------------------------------------------------
-// parseViewFile: records
-// ---------------------------------------------------------------------------
-
 test('parseViewFile: parses a primary form view record', () => {
   const result = parseViewFile(FORM_FILE, {
     moduleName: 'event',
@@ -112,18 +95,15 @@ test('parseViewFile: parses a primary form view record', () => {
   assert.equal(form.line, 3);
   assert.equal(form.archError, undefined);
 
-  // arch: trimmed + dedented XML, root is the form
   assert.ok(form.arch.startsWith('<form string="Events">'), form.arch.slice(0, 40));
   assert.equal(form.arch.split('\n')[1], '    <header>');
   assert.equal(form.arch.split('\n').at(-1), '</form>');
   assert.ok(!form.arch.endsWith('\n'));
 
-  // source: trimmed + dedented record element
   assert.ok(form.source.startsWith('<record id="view_event_form" model="ir.ui.view">'));
   assert.ok(form.source.endsWith('</record>'));
   assert.equal(form.source.split('\n')[1], '    <field name="name">event.event.form</field>');
 
-  // preview tree shape
   assert.equal(form.preview.tag, 'form');
   assert.equal(form.preview.attrs.string, 'Events');
   assert.deepEqual(
@@ -140,7 +120,6 @@ test('parseViewFile: parses a primary form view record', () => {
   assert.equal(page.attrs.string, 'Tickets');
   assert.equal(page.children[0].tag, 'field');
 
-  // field metadata follows document order, nested included
   assert.deepEqual(form.fields, ['name', 'date_begin', 'ticket_ids']);
   assert.equal(form.fieldCount, 3);
   assert.equal(form.fieldText, 'name date_begin ticket_ids');
@@ -172,7 +151,6 @@ test('parseViewFile: parses list record and template, ignores other models', () 
   assert.deepEqual(template.fields, []);
   assert.equal(template.fieldText, '');
 
-  // The ir.actions.act_window record is counted but not returned as a view.
   assert.equal(otherRecordCount, 1);
   assert.ok(views.every((view) => view.id !== 'some_action'));
 });
@@ -300,7 +278,6 @@ test('parseViewFile: extension view via inherit_id text field', () => {
   const { views } = parseViewFile(xml);
   assert.equal(views[0].inheritId, 'mod.parent_view');
   assert.equal(views[0].mode, 'extension');
-  // Without a module name the xml id is the raw id attribute.
   assert.equal(views[0].xmlId, 'v2');
 });
 
@@ -412,7 +389,6 @@ test('parseViewFile: entities, CDATA and comments are tolerated', () => {
   assert.equal(views.length, 1);
   const view = views[0];
   assert.equal(view.id, 'real_view');
-  // name field got a CDATA value (preferred over the record's name attribute)
   assert.equal(view.name, 'Cash & <Carry>');
   assert.equal(view.model, 'cash & carry');
   assert.equal(view.preview.tag, 'form');
@@ -501,15 +477,10 @@ test('parseViewFile: fieldText is ordered, unique and space joined', () => {
     </form></field>
 </record></odoo>`;
   const { views } = parseViewFile(xml);
-  // invisible fields are not excluded
   assert.deepEqual(views[0].fields, ['a', 'b', 'c', 'invisible_one']);
   assert.equal(views[0].fieldText, 'a b c invisible_one');
   assert.equal(views[0].fieldCount, 4);
 });
-
-// ---------------------------------------------------------------------------
-// parseArch: preview tree
-// ---------------------------------------------------------------------------
 
 test('parseArch: nested tree shape and document order', () => {
   const arch = `<form string="F">
@@ -611,7 +582,6 @@ test('parseArch: strips comments and processing instructions', () => {
 });
 
 test('parseArch: tolerates malformed markup without throwing', () => {
-  // Mismatched close tags, boolean attribute without a value, unescaped '&'.
   const arch = `<form><group><field name="a"><field name="b"/></group>
       <field name="c" required string="a & b"/>
       </bogus></form>`;
@@ -626,23 +596,18 @@ test('parseArch: tolerates malformed markup without throwing', () => {
   assert.equal(fieldC.attrs.required, '');
   assert.equal(fieldC.attrs.string, 'a & b');
 
-  // Stray close tag before the real root.
   assert.equal(parseArch('</bogus><form><field name="x"/></form>').root.tag, 'form');
 
-  // Several top-level elements are kept behind a virtual root (extension
-  // arches often hold multiple locators without a wrapper element).
   const multi = parseArch('<form/><list/>').root;
   assert.equal(multi.tag, '#arch');
   assert.equal(multi.virtual, true);
   assert.deepEqual([...multi.children].map((child) => child.tag), ['form', 'list']);
 
-  // '>' inside a quoted attribute value must not terminate the tag.
   const gtAttr = parseArch(
     `<form><field name="a" domain="[('state','>','x')]"/><field name="b"/></form>`,
   );
   assert.deepEqual(gtAttr.fields, ['a', 'b']);
 
-  // Unterminated tag at EOF: whatever came before is still returned.
   assert.doesNotThrow(() => parseArch('<form><field name="x"'));
   assert.equal(parseArch('<form><field name="x"').root.tag, 'form');
 });
@@ -654,7 +619,6 @@ test('parseArch: QWeb / legacy quirks are tolerated', () => {
   assert.equal(root.children[0].tag, 'div');
   assert.equal(root.children[0].text, '{% if x %} hi {% endif %}');
 
-  // Legacy attrs/states attributes are kept verbatim.
   const legacy = parseArch(
     `<form><button attrs="{'invisible': [('state','=','draft')]}" states="draft" name="go"/></form>`,
   );
@@ -698,14 +662,9 @@ test('parseArch: input is capped at 1 MiB', () => {
   assert.ok(result.root.text.length > 0);
   assert.ok(result.root.text.length <= 1024 * 1024);
 
-  // A field that only appears after the cap is not collected.
   const lateField = `<form>${' '.repeat(1024 * 1024)}<field name="late"/></form>`;
   assert.deepEqual(parseArch(lateField).fields, []);
 });
-
-// ---------------------------------------------------------------------------
-// indexViewFile
-// ---------------------------------------------------------------------------
 
 test('indexViewFile: matches parseViewFile summaries and never builds trees', () => {
   const full = parseViewFile(FORM_FILE, { moduleName: 'event' });
@@ -714,8 +673,6 @@ test('indexViewFile: matches parseViewFile summaries and never builds trees', ()
   assert.equal(index.views.length, full.views.length);
   assert.equal(index.otherRecordCount, full.otherRecordCount);
 
-  // `calls` is the index-time method-call extraction (G3): a bounded list of
-  // {name, tag, type, line} per view, deliberately not the arch tree.
   const summaryKeys = [
     'calls',
     'fieldText',
@@ -767,10 +724,6 @@ test('indexViewFile: fieldText is empty without arch', () => {
 </record></odoo>`;
   assert.equal(indexViewFile(xml).views[0].fieldText, '');
 });
-
-// ---------------------------------------------------------------------------
-// Corpus smoke tests (skipped when the checkout is not present)
-// ---------------------------------------------------------------------------
 
 function collectViewFiles(dir, out = [], limit = Infinity) {
   if (out.length >= limit) return out;
@@ -844,7 +797,6 @@ test('corpus smoke: parses real Odoo view files without throwing', { skip: !CAN_
   );
 });
 
-// `event/views/event_event_views.xml` is the Odoo 17/18 file name; older checkouts skip this test.
 test('corpus smoke: the core event form view is found', { skip: !CAN_RUN_CORPUS || !fs.existsSync(EVENT_FILE) }, () => {
   const event = parseViewFile(fs.readFileSync(EVENT_FILE, 'utf8'), { moduleName: 'event' });
   const eventForm = event.views.find((view) => view.id === 'view_event_form');
@@ -874,9 +826,6 @@ test('corpus speed: indexViewFile handles 200 real files quickly', { skip: !CAN_
   for (const text of texts) views += indexViewFile(text).views.length;
   const elapsedMs = performance.now() - startedAt;
 
-  // Measured on an Odoo 18 checkout: ~200 files are
-  // indexed in well under 200 ms; the 5 s bound is intentionally generous to
-  // avoid flaky assertions on slow machines.
   console.log(
     `# indexViewFile: ${files.length} files, ${views} views, ${elapsedMs.toFixed(1)} ms`,
   );
@@ -909,7 +858,6 @@ test('parseViewFile exposes exact editable spans and raw source', () => {
   const template = views.find((view) => view.id === 'tpl_a');
   assert.equal(template.sourceRaw, file.slice(template.sourceStart, template.sourceEnd));
   assert.match(template.sourceRaw, /^<template id="tpl_a">/);
-  // A splices edit keeps the rest of the file byte-identical.
   const edited = record.sourceRaw.replace('a.form', 'a.form.edited');
   const next = file.slice(0, record.sourceStart) + edited + file.slice(record.sourceEnd);
   const reparsed = parseViewFile(next, { moduleName: 'mod' });

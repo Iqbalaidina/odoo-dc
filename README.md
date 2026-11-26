@@ -88,6 +88,14 @@ odoo-dc <command> [args] [--root <label|path|all>] [--addons <path>]... [--base 
 Lookup commands (read-only, JSON on stdout unless --format brief):
   roots                          list detected addons roots
   search <query> [--type t]      views by id/model/name/field/file ("res.partner form")
+  compose <xmlId> [--all] [--xpath <expr>]  composed XML (or sliced subtree via --xpath)
+  pymethod <model> <name> [--chain-only]    override chain (--chain-only omits source/flow)
+  triggers <model> <field> [--depth n]      reactive graph: depends, onchange, constrains, related, inverse
+  grep <pattern> [--in ...] [--module glob] Odoo-aware regex search with enclosing context
+  module <name>                             manifest overview, depends closure & reverse-depends
+  xmlid <id-or-query> [--py-refs]           universal XML/CSV record lookup & cross-references
+  routes [query] [--type http|owl|all]      @http.route endpoints & OWL/QWeb static assets
+  lint <rules|super|depends|acl|xpaths|version|all>  static lint suite
   view <xmlId>                   one view: source, line, fields, xpaths
   compose <xmlId> [--all]        composed arch as XML (base + chain; --all = every inheritor)
   related <xmlId>                base view, direct inheritors, xpath patches, actions

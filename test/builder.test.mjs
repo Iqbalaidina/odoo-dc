@@ -156,8 +156,6 @@ test('manifest and init patch helpers', () => {
   assert.equal(ensureManifestData(MANIFEST, ['views/menu.xml']), MANIFEST);
   assert.equal(ensureManifestData("{'depends': ['base']}", ['views/a.xml']), "{'depends': ['base'],\n    'data': [\n        'views/a.xml',\n    ],}");
   assert.equal(ensureManifestData("{'depends': ['base'], 'data': ['a.xml']}", ['b.xml']), "{'depends': ['base'], 'data': ['a.xml',\n        'b.xml',]}");
-  // Real-corpus shapes: a commented-out entry is not "present", a trailing comment and a
-  // blank line before `]` stay where they are, a `]` inside a comment does not end the list.
   assert.equal(
     ensureManifestData("{\n    'data': [\n        # 'wizard/a.xml',\n        'data/seq.xml',\n\n    ],\n}", ['wizard/a.xml']),
     "{\n    'data': [\n        # 'wizard/a.xml',\n        'data/seq.xml',\n        'wizard/a.xml',\n\n    ],\n}",
@@ -176,7 +174,7 @@ test('manifest and init patch helpers', () => {
 test('generated Python compiles and XML parses (needs python3)', (t) => {
   let python;
   for (const candidate of ['python3', 'python']) {
-    try { execFileSync(candidate, ['--version'], { stdio: 'ignore' }); python = candidate; break; } catch { /* try next */ }
+    try { execFileSync(candidate, ['--version'], { stdio: 'ignore' }); python = candidate; break; } catch {}
   }
   if (python === undefined) { t.skip('python3 not available'); return; }
   const plan = buildPlan({ ...bookSpec(), createModule: true }, { version: 15, existing: {}, models: new Map([['res.partner', { module: 'base' }]]) });
@@ -217,12 +215,10 @@ test('builder_apply: target guard, stale patch refused before any write, rollbac
     await assert.rejects(applyPlan(dir, { ok: true, files: [{ op: 'create', path: '../x.py', after: '' }] }), /not a plain relative path/);
     await assert.rejects(applyPlan(dir, { ok: false, files: [] }), /plan with errors/);
 
-    // A path that cannot even be read is refused in the pre-check, before any write.
     mkdirSync(join(dir, 'm', 'blocked.xml'));
     await assert.rejects(applyPlan(dir, { ok: true, files: [{ op: 'create', path: 'm/a_new.py', after: 'x' }, { op: 'create', path: 'm/blocked.xml', after: 'y' }] }),
       (error) => error.code === 'read-failed');
     assert.equal(existsSync(join(dir, 'm', 'a_new.py')), false);
-    // A write that fails midway rolls back the earlier create and patch.
     const real = { ok: true, files: [
       { op: 'create', path: 'm/a_new.py', after: 'x' },
       { op: 'patch', path: 'm/__manifest__.py', before: "{'data': []}\n", after: 'patched' },
@@ -242,7 +238,6 @@ test('builder_apply: target guard, stale patch refused before any write, rollbac
 });
 
 test('regressions from the real corpus: commented data key, CSV column order, existing-model views', () => {
-  // A real Odoo 15 manifest had `# 'data': [...]` above the real key.
   const commented = "{\n    'depends': ['web'],\n    # 'data': [ 'views/old.xml', ],\n    'data': [\n        'views/a.xml',\n    ],\n}\n";
   assert.equal(ensureManifestData(commented, ['views/b.xml']), "{\n    'depends': ['web'],\n    # 'data': [ 'views/old.xml', ],\n    'data': [\n        'views/a.xml',\n        'views/b.xml',\n    ],\n}\n");
   const onlyCommented = "{\n    'depends': ['web'],\n    # 'data': [ 'views/old.xml', ],\n}\n";
@@ -258,7 +253,6 @@ test('regressions from the real corpus: commented data key, CSV column order, ex
   });
   assert.equal(slashId.ok, true, '`/id` headers are accepted');
 
-  // Index types are lowercased by the caller; fields outside the depends closure are dropped or refused.
   const partner = { module: 'base', fields: [
     { name: 'name', type: 'char', module: 'base' }, { name: 'parent_id', type: 'many2one', module: 'base' },
     { name: 'child_ids', type: 'one2many', module: 'base' }, { name: 'sale_order_ids', type: 'one2many', module: 'sale' },

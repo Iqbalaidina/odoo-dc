@@ -1,21 +1,4 @@
 #!/usr/bin/env python3
-"""AST backend for the odoo-dc Python index.
-
-The Harness host and the CLI keep file discovery, size caps and caching. They
-send one JSON request on stdin and read one JSON response on stdout:
-
-    {"schemaVersion": 1,
-     "files": [{"id": 0, "path": "/abs/x.py", "module": "sale", "rel": "sale/models/x.py"}]}
-
-    {"schemaVersion": 1, "files": [{"id": 0, "parsed": {classes, functions, warnings}}],
-     "errors": [{"id": 0, "message": "..."}], "stats": {...}}
-
-A file that Python cannot parse is reported in `errors` with no `parsed` entry;
-the host counts it as failed and continues. Nothing here reads Odoo, the
-database, or a server: it is `ast` over source text, nothing else.
-
-Run `--probe` to check availability without a request.
-"""
 import ast
 import json
 import re
@@ -38,7 +21,6 @@ KEEP_ATTRS = {
     "groups", "ondelete", "inverse", "search", "tracking", "index", "required",
     "readonly", "store", "company_dependent", "delegate", "precompute",
 }
-# Mirrors the JS scanner's KEYWORDS set, so both backends drop the same noise.
 STOP_WORDS = {
     "if", "elif", "else", "for", "while", "return", "yield", "assert", "with",
     "lambda", "and", "or", "not", "in", "is", "None", "True", "False", "del",
@@ -54,13 +36,6 @@ OPERATOR_CHARS = set("=+-*/%<>!&|^~@.,:;()[]{}")
 
 
 def literal(node):
-    """One field attribute in the form the scanner records it.
-
-    Strings lose their quotes; everything else stays Python source text
-    (`"[('a', 'A')]"`, `"False"`, `"1.5"`). The engine parses those strings the
-    same way for both backends, so `parseSelectionLiteral` and the builder keep
-    working unchanged.
-    """
     if isinstance(node, ast.Constant):
         if isinstance(node.value, str):
             return node.value
@@ -87,7 +62,6 @@ TOKEN_PATTERN = re.compile(r"""
 
 
 def gram_hash(values):
-    """FNV-1a over five small integers (one 5-gram of token ids)."""
     value = FNV_OFFSET
     for item in values:
         value = ((value ^ item) * FNV_PRIME) & 0xFFFFFFFF
@@ -95,11 +69,6 @@ def gram_hash(values):
 
 
 def body_tokens(source):
-    """Normalised tokens of a method body: strings -> S, numbers -> N.
-
-    A regex scan is used instead of a char loop: the same token stream, about
-    three times faster across 29 000 methods.
-    """
     tokens = []
     for match in TOKEN_PATTERN.finditer(source):
         kind = match.lastgroup
@@ -115,7 +84,6 @@ def body_tokens(source):
 
 
 def shingle_signature(source):
-    """Token count plus the ascending bottom-48 5-gram hashes of one body."""
     tokens = body_tokens(source)
     if len(tokens) < SHINGLE_MIN_TOKENS:
         return len(tokens), []
@@ -202,7 +170,6 @@ def fields_of(cls):
         for key, node_value in kwargs.items():
             if key in KEEP_ATTRS:
                 attrs[key] = literal(node_value)
-        # `fields.Selection([('a', 'A')])` passes its list positionally; keep it.
         if field_type == "Selection" and "selection" not in attrs and positional:
             first = literal(positional[0])
             if isinstance(first, str) and first.lstrip().startswith("["):
@@ -220,11 +187,6 @@ def fields_of(cls):
 
 
 def analyze_body(body, source_lines):
-    """One traversal: call sites and `super()` targets of a method body.
-
-    Decorators, default values and annotations are outside `body`, so nothing
-    from a signature leaks into the call list.
-    """
     calls = []
     supers = []
     seen = set()
@@ -262,8 +224,6 @@ def analyze_body(body, source_lines):
 
 MAX_RAISES_PER_METHOD = 50
 
-# Odoo's user-facing exception names; any other class is kept as raised, but
-# these are the ones the `errors` command highlights.
 ODOO_ERRORS = {
     "UserError", "ValidationError", "AccessError", "AccessDenied", "MissingError",
     "RedirectWarning", "ConcurrencyError", "Warning", "except_orm", "CacheMiss",
@@ -271,7 +231,6 @@ ODOO_ERRORS = {
 
 
 def unwrap_message(node):
-    """Peel `_("...")`, `_("...") % args` and `_("...").format(...)` to the literal."""
     translated = False
     current = node
     for _ in range(4):
@@ -294,7 +253,6 @@ def unwrap_message(node):
 
 
 def message_of_call(call):
-    """First argument of a raise: a constant, `_("...")` or its source text."""
     if not call.args:
         return "", False
     original = call.args[0]
@@ -308,7 +266,6 @@ def message_of_call(call):
 
 
 def collect_raises(node, out):
-    """Raise statements of one method body, skipping nested functions and classes."""
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
         return
     if isinstance(node, ast.Raise):
@@ -359,6 +316,149 @@ def raises_of(body):
     return out
 
 
+MAX_ENV_WRITES_PER_METHOD = 40
+MAX_SQL_TOUCHES_PER_METHOD = 20
+
+SQL_UPDATE_RE = re.compile(r"\bUPDATE\s+(?:ONLY\s+)?\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s+SET\s+([\s\S]+?)(?:\bWHERE\b|\bFROM\b|\bRETURNING\b|;|$)", re.IGNORECASE)
+SQL_INSERT_RE = re.compile(r"\bINSERT\s+INTO\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s*\(([^)]+)\)", re.IGNORECASE)
+SQL_DELETE_RE = re.compile(r"\bDELETE\s+FROM\s+(?:ONLY\s+)?\"?([A-Za-z_][A-Za-z0-9_]*)\"?", re.IGNORECASE)
+SQL_ASSIGN_COL_RE = re.compile(r"\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s*=")
+
+
+def _env_model_from_expr(expr, aliases):
+    if isinstance(expr, ast.Name):
+        return aliases.get(expr.id, "")
+    if isinstance(expr, ast.Subscript):
+        val = expr.value
+        is_env = (isinstance(val, ast.Attribute) and val.attr == "env") or (isinstance(val, ast.Name) and val.id == "env")
+        if is_env:
+            sl = expr.slice
+            if isinstance(sl, ast.Constant) and isinstance(sl.value, str):
+                return sl.value.strip()
+        return _env_model_from_expr(val, aliases)
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+        if expr.func.attr in ("sudo", "with_context", "with_user", "with_company", "with_env", "search", "browse", "filtered", "sorted", "mapped", "exists", "ensure_one"):
+            return _env_model_from_expr(expr.func.value, aliases)
+    return ""
+
+
+def _dict_keys_of(expr, dict_aliases):
+    keys = []
+    if isinstance(expr, ast.Dict):
+        for k in expr.keys:
+            if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                keys.append(k.value)
+    elif isinstance(expr, (ast.List, ast.Tuple)):
+        for elt in expr.elts:
+            keys.extend(_dict_keys_of(elt, dict_aliases))
+    elif isinstance(expr, ast.Name) and expr.id in dict_aliases:
+        keys.extend(dict_aliases[expr.id])
+    return sorted(set(keys))
+
+
+def _sql_string_of(expr, str_aliases=None):
+    if isinstance(expr, ast.Name) and str_aliases is not None:
+        return str_aliases.get(expr.id, "")
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.JoinedStr):
+        return "".join(v.value for v in expr.values if isinstance(v, ast.Constant) and isinstance(v.value, str))
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Mod, ast.Add)):
+        left = _sql_string_of(expr.left, str_aliases)
+        right = _sql_string_of(expr.right, str_aliases) if isinstance(expr.op, ast.Add) else ""
+        return left + right
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "format":
+        return _sql_string_of(expr.func.value, str_aliases)
+    return ""
+
+
+def _parse_sql_touches(sql_text, lineno, out):
+    if not sql_text:
+        return
+    for m in SQL_UPDATE_RE.finditer(sql_text):
+        if len(out) >= MAX_SQL_TOUCHES_PER_METHOD:
+            return
+        table = m.group(1).lower()
+        cols = sorted(set(SQL_ASSIGN_COL_RE.findall(m.group(2))))
+        out.append({"table": table, "op": "UPDATE", "fields": cols[:40], "line": lineno})
+    for m in SQL_INSERT_RE.finditer(sql_text):
+        if len(out) >= MAX_SQL_TOUCHES_PER_METHOD:
+            return
+        table = m.group(1).lower()
+        cols = sorted(set(c.strip().strip('"').strip() for c in m.group(2).split(",") if c.strip()))
+        out.append({"table": table, "op": "INSERT", "fields": cols[:40], "line": lineno})
+    for m in SQL_DELETE_RE.finditer(sql_text):
+        if len(out) >= MAX_SQL_TOUCHES_PER_METHOD:
+            return
+        out.append({"table": m.group(1).lower(), "op": "DELETE", "fields": [], "line": lineno})
+
+
+def env_writes_and_sql(body):
+    aliases = {}
+    dict_aliases = {}
+    str_aliases = {}
+    env_writes = []
+    sql_touches = []
+
+    def walk(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, ast.Assign):
+            model = _env_model_from_expr(node.value, aliases)
+            if model:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        aliases[tgt.id] = model
+            dkeys = _dict_keys_of(node.value, dict_aliases)
+            if dkeys:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        dict_aliases[tgt.id] = sorted(set(dict_aliases.get(tgt.id, []) + dkeys))
+            sql_str = _sql_string_of(node.value, str_aliases)
+            if sql_str:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        str_aliases[tgt.id] = sql_str
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Attribute) and not tgt.attr.startswith("_"):
+                    tmodel = _env_model_from_expr(tgt.value, aliases)
+                    if tmodel and len(env_writes) < MAX_ENV_WRITES_PER_METHOD:
+                        env_writes.append({"model": tmodel, "op": "assign", "fields": [tgt.attr], "line": node.lineno})
+                elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name) and isinstance(tgt.slice, ast.Constant) and isinstance(tgt.slice.value, str):
+                    dict_aliases[tgt.value.id] = sorted(set(dict_aliases.get(tgt.value.id, []) + [tgt.slice.value]))
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and isinstance(node.op, ast.Add):
+            extra = _sql_string_of(node.value, str_aliases)
+            if extra:
+                str_aliases[node.target.id] = str_aliases.get(node.target.id, "") + extra
+        elif isinstance(node, ast.For):
+            model = _env_model_from_expr(node.iter, aliases)
+            if model and isinstance(node.target, ast.Name):
+                aliases[node.target.id] = model
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            attr = node.func.attr
+            if attr in ("write", "create") and node.args and len(env_writes) < MAX_ENV_WRITES_PER_METHOD:
+                tmodel = _env_model_from_expr(node.func.value, aliases)
+                if tmodel:
+                    fields = _dict_keys_of(node.args[0], dict_aliases)
+                    if fields:
+                        env_writes.append({"model": tmodel, "op": attr, "fields": fields[:40], "line": node.lineno})
+            elif attr == "update" and isinstance(node.func.value, ast.Name) and node.args:
+                dkeys = _dict_keys_of(node.args[0], dict_aliases)
+                if dkeys:
+                    dict_aliases[node.func.value.id] = sorted(set(dict_aliases.get(node.func.value.id, []) + dkeys))
+            elif attr == "execute" and node.args and len(sql_touches) < MAX_SQL_TOUCHES_PER_METHOD:
+                recv = node.func.value
+                is_cr = (isinstance(recv, ast.Attribute) and recv.attr in ("cr", "_cr")) or (isinstance(recv, ast.Name) and recv.id in ("cr", "_cr", "cursor"))
+                if is_cr:
+                    _parse_sql_touches(_sql_string_of(node.args[0], str_aliases), node.lineno, sql_touches)
+        for child in ast.iter_child_nodes(node):
+            walk(child)
+
+    for stmt in body:
+        walk(stmt)
+    return env_writes, sql_touches
+
+
 def decorators_of(node):
     out = []
     for dec in node.decorator_list:
@@ -386,6 +486,7 @@ def methods_of(cls, source_lines):
         except Exception:
             args = ""
         calls, supers = analyze_body(node.body, source_lines)
+        env_writes, sql_touches = env_writes_and_sql(node.body)
         out.append({
             "name": node.name,
             "line": start,
@@ -395,6 +496,8 @@ def methods_of(cls, source_lines):
             "superCalls": supers,
             "calls": calls,
             "raises": raises_of(node.body),
+            "envWrites": env_writes,
+            "sqlTouches": sql_touches,
             "tokens": tokens,
             "shingles": shingles,
         })
@@ -410,12 +513,16 @@ def functions_of(tree, source_lines):
         end = getattr(node, "end_lineno", start)
         tokens, shingles = shingle_signature("\n".join(source_lines[start - 1:end]))
         calls, _supers = analyze_body(node.body, source_lines)
+        env_writes, sql_touches = env_writes_and_sql(node.body)
         out.append({
             "name": node.name,
             "line": start,
             "endLine": end,
             "decorators": decorators_of(node),
             "calls": calls,
+            "raises": raises_of(node.body),
+            "envWrites": env_writes,
+            "sqlTouches": sql_touches,
             "tokens": tokens,
             "shingles": shingles,
         })
@@ -423,7 +530,6 @@ def functions_of(tree, source_lines):
 
 
 def parse_file(path, rel, module):
-    """Parse one Python file. Raises SyntaxError/ValueError for unparsable input."""
     size = os.path.getsize(path)
     if size > MAX_FILE_BYTES:
         raise ValueError("file-too-large")
@@ -455,6 +561,10 @@ def parse_file(path, rel, module):
         rec_name = first_string(attrs["_rec_name"]) if "_rec_name" in attrs else ""
         table = first_string(attrs["_table"]) if "_table" in attrs else ""
         parent_name = first_string(attrs["_parent_name"]) if "_parent_name" in attrs else ""
+        bool_attr = lambda k: isinstance(attrs.get(k), ast.Constant) and isinstance(attrs.get(k).value, bool) and attrs.get(k).value
+        is_abstract = bool_attr("_abstract")
+        is_transient = bool_attr("_transient")
+        no_register = isinstance(attrs.get("_register"), ast.Constant) and attrs.get("_register").value is False
         try:
             bases = [ast.unparse(base) for base in node.bases]
         except Exception:
@@ -473,6 +583,9 @@ def parse_file(path, rel, module):
             "recName": rec_name,
             "table": table,
             "parentName": parent_name,
+            "isAbstract": is_abstract,
+            "isTransient": is_transient,
+            "noRegister": no_register,
             "fields": fields_of(node),
             "methods": methods_of(node, source_lines),
         })
@@ -507,7 +620,6 @@ def main(argv):
         sys.stderr.write("odoo-dc ast: `files` must be a list\n")
         return 2
     if not hasattr(ast, "unparse"):
-        # Python 3.8 has no ast.unparse; the host falls back to the JS scanner.
         sys.stderr.write("odoo-dc ast: python 3.9 or newer is required\n")
         return 3
     results = []

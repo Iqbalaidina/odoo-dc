@@ -1,10 +1,3 @@
-/**
- * Builder subcommands of odoo-dc: `module new`, `model new`, `view new`, `access add`, `build`.
- *
- * The only CLI commands that write. Dry-run by default (plan + diff, exit 0); `--apply` writes
- * through `lib/builder_apply.js` (custom roots only, no overwrite, `.bak` + atomic rename,
- * rollback on a midway failure). Plan errors exit 1 with every error listed; nothing is written.
- */
 import { readFile } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 
@@ -31,15 +24,14 @@ export const BUILDER_USAGE = `Builder (writes only with --apply; default is a dr
     common: --apply  --odoo-version n  --into <addons dir> (default: where <module> is found)  --no-backup
     field token: name:type[:comodel[:inverse]|:a=A|b=B][:required][:readonly][:index][:default=value]`;
 
-/** Boolean flags the builder adds to the CLI parser. */
 export const BUILDER_BOOL_FLAGS = ['apply', 'application', 'no-action', 'no-access', 'create-module', 'no-backup'];
 
-/**
- * Is this invocation a builder command?
- * @param {string} cmd - first positional.
- * @param {string[]} args - remaining positionals.
- * @returns {boolean} true for builder commands.
- */
+export const BUILDER_VALUE_FLAGS = [
+  'summary', 'category', 'name', 'spec', 'depends', 'preset', 'field', 'fields',
+  'menu', 'menu-parent', 'description', 'views', 'access', 'inherit', 'expr',
+  'position', 'id', 'type', 'odoo-version', 'into',
+];
+
 export function isBuilderCommand(cmd, args) {
   if (cmd === 'build') return true;
   if ((cmd === 'module' || cmd === 'model') && args[0] === 'new') return true;
@@ -49,7 +41,6 @@ export function isBuilderCommand(cmd, args) {
 
 const usageError = (message) => Object.assign(new Error(message), { exitCode: 2, code: 'usage' });
 
-/** Wrap token parse errors as usage errors. */
 function tokens(list, parse) {
   try {
     return list.map(parse);
@@ -59,15 +50,6 @@ function tokens(list, parse) {
   }
 }
 
-/**
- * Turn CLI arguments into a builder spec.
- * @param {string} cmd - command.
- * @param {string[]} args - positionals after the command.
- * @param {(key: string) => string | undefined} one - last value of a flag.
- * @param {(key: string) => string[]} all - every value of a flag.
- * @param {(key: string) => boolean} has - boolean flag present.
- * @returns {Promise<object>} spec.
- */
 async function specFrom(cmd, args, one, all, has) {
   const list = (key) => all(key).flatMap((value) => value.split(',')).map((value) => value.trim()).filter(Boolean);
   const moduleOpts = () => ({
@@ -128,18 +110,16 @@ async function specFrom(cmd, args, one, all, has) {
   return { module: args[1], access: [{ model: args[2], group: args[3] === '-' ? '' : args[3], perms: args[4] }] };
 }
 
-/** A root the builder may write to (predicate form of `assertWritableTarget`). */
 function isWritableRoot(root, allRoots) {
   try {
     assertWritableTarget(root.path, allRoots);
     return true;
   } catch (error) {
-    if (error instanceof ApplyError) return false; // dt:escape the guard's refusal is the answer here
+    if (error instanceof ApplyError) return false;
     throw error;
   }
 }
 
-/** Every model name the spec touches (to look up in the Python index). */
 function modelsOf(spec) {
   const names = new Set();
   for (const model of spec.models ?? []) {
@@ -153,7 +133,6 @@ function modelsOf(spec) {
   return [...names];
 }
 
-/** Odoo major version: --odoo-version, else release.py under the workspace or base. */
 async function odooVersion(one, dirs) {
   const flag = one('odoo-version');
   if (flag !== undefined) {
@@ -174,11 +153,6 @@ async function odooVersion(one, dirs) {
   throw Object.assign(new Error(`Cannot find odoo/odoo/release.py under ${dirs.filter(Boolean).join(' or ')}; pass --odoo-version`), { exitCode: 1, code: 'unknown-version' });
 }
 
-/**
- * Run a builder command.
- * @param {object} env - `{ cmd, args, one, all, has, allRoots, base, get }` from the CLI main.
- * @returns {Promise<object>} result for JSON / brief output.
- */
 export async function runBuilder(env) {
   const { cmd, args, one, all, has, allRoots, base, get } = env;
   const spec = await specFrom(cmd, args, one, all, has);
@@ -259,11 +233,6 @@ export async function runBuilder(env) {
   return result;
 }
 
-/**
- * Text report of a builder result.
- * @param {object} r - result of `runBuilder`.
- * @returns {string} brief text.
- */
 export function builderBrief(r) {
   const out = [`${r.mode}  ${r.module}  Odoo ${r.odooVersion} (${r.versionSource})  ${r.addonsDir}`];
   for (const warning of r.warnings) out.push(`WARNING ${warning}`);

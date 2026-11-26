@@ -30,6 +30,9 @@
     "static-analysis"
   ],
   "scripts": {
-    "test": "node --test test/engine.test.mjs test/parse.test.mjs test/python.test.mjs test/python_flow.test.mjs test/security.test.mjs test/cli.test.mjs test/builder.test.mjs test/audit.test.mjs"
+    "lint": "npm run lint:comments",
+    "lint:comments": "node scripts/lint-comments.mjs --strict-ratchet",
+    "lint:comments:ratchet": "node scripts/lint-comments.mjs --ratchet",
+    "test": "node --test test/engine.test.mjs test/parse.test.mjs test/python.test.mjs test/python_flow.test.mjs test/security.test.mjs test/cli.test.mjs test/builder.test.mjs test/audit.test.mjs test/features.test.mjs test/tiers.test.mjs test/lint-comments.test.mjs"
   }
 }

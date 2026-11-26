@@ -1,24 +1,12 @@
 #!/usr/bin/env node
-/**
- * odoo-dc: command-line access to the Odoo design console engine (`lib/engine.js`).
- *
- * Calls the same transport-free engine (`lib/engine.js`) as the HTTP route, so
- * the output matches the browser console. Lookup commands are read-only GET actions:
- * there is deliberately no `save` command. The only writing commands are the
- * builder ones (`cli/build.mjs`), dry-run unless `--apply` is given.
- *
- * Failure path: fail fast. Errors print one JSON object to stderr, exit code 1
- * (2 for usage errors). Nothing is swallowed: partial results carry explicit
- * `warnings` / `truncated` / `errors` fields instead.
- */
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { buildTrace, createTraceId, formatTraceLine } from '../lib/error_trace.js';
-import { readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 import { CONSOLE_VERSION, EngineError, createEngine } from '../lib/engine.js';
-import { BUILDER_BOOL_FLAGS, BUILDER_USAGE, builderBrief, isBuilderCommand, runBuilder } from './build.mjs';
+import { BUILDER_BOOL_FLAGS, BUILDER_VALUE_FLAGS, BUILDER_USAGE, builderBrief, isBuilderCommand, runBuilder } from './build.mjs';
 
 const USAGE = `odoo-dc <command> [args] [--root <label|path|all>] [--addons <path>]... [--base <dir>] [--limit n] [--refresh] [--format brief|json|compact] [--fields a,b] [--include-data] [--no-cache]
         [--no-python-ast] [--python-bin <path>] [--python-ast-workers n]
@@ -28,7 +16,9 @@ Lookup commands (read-only, JSON on stdout unless --format brief):
   doctor                         versions, roots, index and cache health, skipped files, warnings
   search <query> [--type t]      views by id/model/name/field/file ("res.partner form")
   view <xmlId>                   one view: source, line, fields, xpaths
-  compose <xmlId> [--all]        composed arch as XML (base + chain; --all = every inheritor)
+  compose <xmlId> [--all] [--xpath <expr>]
+                                 composed arch as XML (base + chain; --all = every inheritor;
+                                 --xpath slices to matching subtree(s))
   related <xmlId> [--scope root] base view, direct inheritors (every indexed root), xpath patches, actions
   impact <xmlId>                 everything affected by editing a view: all inheritors (transitive,
                                  cross-root, primary/extensions tagged), actions opening it, fields it
@@ -37,9 +27,20 @@ Lookup commands (read-only, JSON on stdout unless --format brief):
   action <xmlId>                 one window action (domain, context, target views, source)
   field <model> <field>          definition, views showing it, methods reading/writing it
                                  [--max-files n (60)] [--max-methods n (200)]
+  triggers <model> <field>       reactive graph: @api.depends/onchange/constrains, related, inverse
+                                 (cross-model + transitive) [--depth n (3)] [--module glob]
+  grep <pattern>                 Odoo-aware regex search across modules [--in models|views|data|
+                                 security|static|manifest|tests|all] [--module glob] [--model m]
+                                 [--fixed] [-i|--ignore-case] [--installed-only]
+  module <name>                  manifest overview, depends closure, reverse-depends & model counts
+  xmlid <id-or-query>            universal XML/CSV record lookup & cross-references (incl. data/demo)
+                                 [--py-refs] [--no-refs] [--model m] [--module glob]
+  routes [query]                 @http.route endpoints & OWL/QWeb static assets
+                                 [--type http|owl|all] [--module glob]
   pysearch <query> [--type method|function|model]
   pymodel <model>                fields + methods of a model
-  pymethod <model> <name> [--step n]   override chain, super() targets, source
+  pymethod <model> <name> [--step n] [--chain-only]
+                                 override chain, super() targets, source (--chain-only skips source/flow)
   callers <model> <method>       call sites of a method: python bodies, view buttons/<function>,
                                  server actions [--limit n]. One positional = method only, no
                                  model filter.
@@ -53,6 +54,19 @@ Lookup commands (read-only, JSON on stdout unless --format brief):
   group <xmlId>                  group trace: includes / included by, per-model R/W/C/D, record rules,
                                  everything it gates (short ids resolve when unique)
   acl <model>                    model trace: ACL per group, record rules, field-level groups, users of the model
+  explain-access <model> [op]    why a read/write/create/unlink can be refused: ACL rows granting op,
+                                 global rules (ANDed) and group rules (ORed) that apply, with domains.
+                                 op = read|write|create|unlink (or r/w/c/u), default read
+  lint <check> [--module glob] [--model m] [--odoo-version n]
+                                 static lint checks:
+                                   rules   record rules reading an archivable user x2many
+                                   super   overrides that skip super()
+                                   depends @api.depends/onchange/constrains & related= pointing to unknown fields
+                                   acl     concrete models missing any ir.model.access row
+                                   xpaths  extension views whose compose has skipped/unmatched locators
+                                   version version footguns (Odoo <=12 depends_context/.count(); >=17 <tree>/attrs=)
+                                   all     run every lint check in one report
+  test-cmd <module> [--db d]     prints (never runs) the odoo-bin test command for one module
   gate <xmlId>                   view/menu/action trace: gating groups, menu chain, restricted nodes,
                                  each group's permissions on the model   [--scope root = this root only]
   get "<raw query string>"       any read action, e.g. 'action=module&module=sale'
@@ -72,7 +86,8 @@ Lookup commands (read-only, JSON on stdout unless --format brief):
                                  refresh, format ("brief"), fields ("a,b" projection), meta
                                  (false drops the global stats/errors from that line).
                                  --schema prints this contract as JSON and writes nothing.
-  acl <model> [--group g] [--granted-to g] [--perm w]
+  acl <model> [--rules] [--group g] [--granted-to g] [--perm w]
+                                 --rules keeps only the record rules (no ACL rows, views, field groups)
                                  model trace; the filters keep only matching rows (group or a
                                  group it is granted to; --perm uses letters r/w/c/u, all must
                                  hold). omitted flags keep every row.
@@ -87,7 +102,8 @@ Roots default to discovery under --base (default $ODOO_DC_BASE, else the current
 --format brief prints one line per hit (search, actions, pysearch) or a short text report
 (view, related, pymethod, pymodel, impact, field, group, acl, gate, builder). --full keeps wireframe trees (view, compose).
 --fields a,b projects the top-level JSON keys (also works per batch item); it is not applied to
---format brief text. --no-meta drops the global stats/errors blocks from JSON results (batch:
+--format brief text; use --max-lines n to cap a brief report and --timing to print the elapsed ms
+(brief: trailing "# elapsed" line, json: stderr). --no-meta drops the global stats/errors blocks from JSON results (batch:
 per-item meta:false), so output only carries the answer.
 --out file writes to a file. compose/impact merge at most 400 views per query; the payload sets
 capped=true and impact warns when the cap (or the 200-child related list) truncates.
@@ -106,48 +122,58 @@ when it cuts a list.
 
 ${BUILDER_USAGE}`;
 
-/** Read-only GET actions of the route. `save`, `folders` and POST-only actions are not listed. */
 const READ_ACTIONS = new Set([
   'roots', 'index', 'file', 'module', 'report', 'pyindex', 'pymethod', 'pymodel', 'fields',
   'search', 'compose', 'related', 'inheritors', 'flows', 'modelflows', 'actions', 'action', 'xpath', 'xpathbase', 'secindex', 'sectrace',
-  'callers', 'dupes', 'similar', 'pybackend', 'errsearch',
+  'callers', 'dupes', 'similar', 'pybackend', 'errsearch', 'secrules',
+  'triggers', 'grep', 'modinfo', 'xmlid', 'routes', 'lint',
 ]);
 
-/** Commands of the `runCommand` switch. Checked before any engine work so a typo is exit 2. */
 const COMMANDS = new Set([
   'roots', 'doctor', 'search', 'view', 'compose', 'related', 'impact', 'actions', 'action',
-  'field', 'pysearch', 'pymodel', 'pymethod', 'errors', 'callers', 'dupes', 'similar', 'access', 'group',
-  'acl', 'gate', 'get',
+  'field', 'triggers', 'grep', 'module', 'xmlid', 'routes', 'pysearch', 'pymodel', 'pymethod', 'errors', 'callers', 'dupes', 'similar', 'access', 'group',
+  'acl', 'gate', 'get', 'explain-access', 'lint', 'test-cmd',
 ]);
 
-/** Contract of one `batch` item; printed by `batch --schema` and enforced before execution. */
 const BATCH_SCHEMA = {
   usage: 'odoo-dc batch [--file cmds.json] [--format brief] [--fields a,b] [--no-meta] [--schema]',
   readOnly: true,
   itemKeys: {
-    action: 'required: one read command (search, view, compose, related, impact, action, actions, field, pymodel, pymethod, pysearch, callers, dupes, similar, access, group, acl, gate, get, roots, doctor)',
+    action: 'required: one read command (search, view, compose, related, impact, action, actions, field, triggers, grep, module, xmlid, routes, pymodel, pymethod, pysearch, errors, callers, dupes, similar, access, group, acl, explain-access, lint, gate, get, roots, doctor)',
     id: 'optional line id (defaults to the item index)',
-    q: 'search, pysearch, actions, access: query string (query is an alias)',
+    q: 'search, pysearch, actions, access, errors, grep, xmlid, routes: query/pattern string (query is an alias)',
     query: 'get: raw query string; alias of q for search-like commands',
-    xmlId: 'view, compose, related, impact, action, group, gate, inheritors',
-    model: 'field: model name; pymodel, acl, callers, similar: model name; pymethod: model name',
-    field: 'field: field name',
-    name: 'pymethod, callers, similar: method name (callers/similar accept "model.method" too)',
+    xmlId: 'view, compose, related, impact, action, group, gate, inheritors, xmlid',
+    model: 'field, triggers, grep, xmlid, pymodel, acl, explain-access, callers, similar, pymethod, errors, lint: model name',
+    field: 'field, triggers: field name',
+    name: 'pymethod, callers, similar, module: method or module name (callers/similar accept "model.method" too)',
+    depth: 'triggers: max transitive depth (1..6, default 3)',
+    in: 'grep: comma categories (models,views,data,security,static,manifest,tests,all)',
+    fixed: 'boolean: grep literal substring match (no regex)',
+    ignoreCase: 'boolean: grep case-insensitive match',
+    pyRefs: 'boolean: xmlid also scans Python files for env.ref(...) strings',
+    noRefs: 'boolean: xmlid skips reference listing',
+    odooVersion: 'lint version: override detected Odoo major version (e.g. 12, 17, 18)',
+    op: 'explain-access: operation (read|write|create|unlink)',
+    check: 'lint: check name (rules|super|depends|acl|xpaths|version|all)',
+    xpath: 'compose: XPath expression to slice the composed arch',
+    chainOnly: 'boolean: pymethod omits source/flow and returns only the override chain',
     root: 'per-item root filter (label, path or id)',
     limit: 'per-item row limit',
-    type: 'per-item type filter (search, pysearch, access)',
+    type: 'per-item type filter (search, pysearch, access, errors)',
     scope: 'per-item scope (root | workspace)',
     step: 'pymethod: override-chain step',
     maxMethods: 'field: max analysed methods (max-methods is an alias)',
     maxFiles: 'field: max view files (max-files is an alias)',
     modules: 'dupes: comma list of module globs (imt_*); module is the alias',
-    module: 'pymodel, field, pysearch: module glob filter (alias of modules here)',
+    module: 'pymodel, field, pysearch, lint: module glob filter (alias of modules here)',
     threshold: 'dupes, similar: similarity threshold (0.2…1)',
     minLines: 'dupes: minimum body line count (min-lines is an alias)',
     minTokens: 'dupes: minimum body token count (min-tokens is an alias)',
     installedOnly: 'boolean: drop rows whose module is known-uninstalled',
     all: 'boolean: compose every inheritor',
     full: 'boolean: keep wireframe data',
+    rules: 'boolean: acl --rules keeps only record rules',
     refresh: 'boolean: force a reindex',
     format: 'brief: render the short text form instead of JSON',
     fields: 'a,b: top-level projection for this line (a JSON array is accepted too)',
@@ -156,69 +182,73 @@ const BATCH_SCHEMA = {
   unknownKeyPolicy: 'fail the item with a hint (exit 1), never silently ignore it',
 };
 
-/** Parse a `--fields` value (comma string or array) into projection keys. */
 function projectionKeys(value) {
   if (Array.isArray(value)) return value.map((key) => String(key).trim()).filter(Boolean);
   if (typeof value !== 'string') return [];
   return value.split(',').map((key) => key.trim()).filter(Boolean);
 }
 
-/** Drop the global index metadata that every command repeats (stats + ACL parse errors). */
 function stripMeta(result) {
   if (result === null || typeof result !== 'object' || Array.isArray(result)) return result;
   const { stats, errors, ...rest } = result;
   return rest;
 }
 
-/** Route error codes that mean "not in this root", so the next root may have it. */
 const NOT_FOUND = new Set(['unknown-view', 'unknown-action-record', 'unknown-file', 'unknown-model']);
 
-/** Perm letters for brief output: R W C D, `-` when absent. */
 const permText = (p) => (p ? `${p.read ? 'R' : '-'}${p.write ? 'W' : '-'}${p.create ? 'C' : '-'}${p.unlink ? 'D' : '-'}` : '----');
 
-/** @param {string[]} argv @returns {{ pos: string[], flags: Map<string, string[]> }} parsed args. */
+const KNOWN_VALUE_FLAGS = new Set([
+  'base', 'addons', 'root', 'limit', 'format', 'fields', 'out', 'max-lines',
+  'type', 'scope', 'model', 'step', 'max-methods', 'max-files', 'modules',
+  'module', 'threshold', 'min-lines', 'min-tokens', 'db', 'installed', 'file',
+  'group', 'granted-to', 'perm', 'prune-days', 'python-bin', 'python-ast-workers',
+  'xpath', 'depth', 'in', 'odoo-version',
+  ...BUILDER_VALUE_FLAGS,
+]);
+
 function parseArgs(argv) {
   const pos = [];
   const flags = new Map();
-  const bool = new Set(['refresh', 'all', 'full', 'help', 'no-cache', 'include-data', 'prune', 'schema', 'no-meta', 'installed-only', 'no-python-ast', 'trace', ...BUILDER_BOOL_FLAGS]);
+  const bool = new Set(['refresh', 'all', 'full', 'help', 'no-cache', 'include-data', 'prune', 'schema', 'no-meta', 'installed-only', 'no-python-ast', 'trace', 'rules', 'timing', 'chain-only', 'fixed', 'ignore-case', 'py-refs', 'no-refs', ...BUILDER_BOOL_FLAGS]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg.startsWith('--')) {
+    if (arg === '--') {
+      for (let j = i + 1; j < argv.length; j += 1) pos.push(argv[j]);
+      break;
+    }
+    if (arg === '-b') {
+      flags.set('format', [...(flags.get('format') ?? []), 'brief']);
+    } else if (arg === '-i') {
+      flags.set('ignore-case', ['1']);
+    } else if (arg.startsWith('--')) {
       const key = arg.slice(2);
-      const value = bool.has(key) ? '1' : argv[i += 1];
-      if (value === undefined) throw usage(`--${key} needs a value`);
-      flags.set(key, [...(flags.get(key) ?? []), value]);
+      if (bool.has(key)) {
+        flags.set(key, [...(flags.get(key) ?? []), '1']);
+      } else if (KNOWN_VALUE_FLAGS.has(key)) {
+        const value = argv[i += 1];
+        if (value === undefined) throw usage(`--${key} needs a value`);
+        flags.set(key, [...(flags.get(key) ?? []), value]);
+      } else {
+        throw usage(`unknown flag --${key}`);
+      }
     } else pos.push(arg);
   }
   return { pos, flags };
 }
 
-/** @param {string} message @returns {Error} usage error (exit 2). */
 function usage(message) {
   return Object.assign(new Error(message), { exitCode: 2, code: 'usage' });
 }
 
-/** Default row budget of one brief list; `--limit` overrides it (G6). */
 const BRIEF_LIMIT = 80;
 
-/** Marker that an engine facade already injects `onlyInstalled=1`. */
 const ONLY_INSTALLED = Symbol('onlyInstalled');
 
-/**
- * Last value of one flag.
- * @param {Map<string, string[]>} flags - parsed flags.
- * @param {string} key - flag name without the leading dashes.
- * @returns {string|undefined} last value, or undefined.
- */
 function lastFlag(flags, key) {
   return flags.get(key)?.at(-1);
 }
 
-/**
- * Compile a comma list of module globs (`imt_*`) to anchored case-insensitive regexps.
- * @param {string|undefined} value - raw flag value.
- * @returns {RegExp[]} one expression per non-empty glob.
- */
 function moduleGlobs(value) {
   if (typeof value !== 'string') return [];
   return value.split(',')
@@ -227,57 +257,28 @@ function moduleGlobs(value) {
     .map((glob) => new RegExp(`^${glob.split('*').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 'i'));
 }
 
-/**
- * @param {RegExp[]} globs - from moduleGlobs.
- * @param {string} module - module name to test.
- * @returns {boolean} true when there is no filter or one glob matches.
- */
 function moduleMatches(globs, module) {
   if (globs.length === 0) return true;
   return globs.some((re) => re.test(String(module ?? '')));
 }
 
-/**
- * G6: never print a bare "…"; say how many rows are hidden and how to widen the list.
- * @param {number} hidden - rows the list cut.
- * @param {string} widen - the flag-level advice.
- * @returns {string} one hint line body.
- */
 function hiddenHint(hidden, widen = 'raise --limit') {
   return `… ${hidden} more (${widen})`;
 }
 
-/**
- * G2 brief line: `--installed-only` is silent when it drops nothing, loud when it does.
- * @param {number|undefined} filtered - rows the engine dropped.
- * @returns {string|null} one line body, or null when nothing was dropped.
- */
 function installedFilterLine(filtered) {
   return Number.isFinite(filtered) && filtered > 0 ? `${filtered} row(s) dropped by --installed-only` : null;
 }
 
-/**
- * One truncation line for a payload that carries `total` next to a shown list.
- * @param {number|undefined} total - unfiltered row count.
- * @param {number} shown - rows already printed.
- * @param {string} widen - flag-level advice.
- * @returns {string} hint line body.
- */
 function truncationLine(total, shown, widen) {
   return total !== undefined && total > shown ? hiddenHint(total - shown, widen) : `… list truncated (${widen})`;
 }
 
-/** @param {Map<string, string[]>} [flags] @returns {number} brief row budget for each list. */
 function briefLimit(flags = new Map()) {
   const value = Number.parseInt(lastFlag(flags, 'limit') ?? '', 10);
   return Number.isFinite(value) && value > 0 ? value : BRIEF_LIMIT;
 }
 
-/**
- * People-facing summary of a field's kwargs (`string="X" ondelete="restrict"`).
- * @param {object|undefined} attrs - field attributes.
- * @returns {string} bounded `key=value` list, or `-`.
- */
 function attrSummary(attrs) {
   const entries = Object.entries(attrs ?? {})
     .filter(([, value]) => value !== null && value !== undefined && value !== '');
@@ -286,11 +287,6 @@ function attrSummary(attrs) {
   return `${shown.join(' ')}${entries.length > shown.length ? ` (+${entries.length - shown.length})` : ''}`;
 }
 
-/**
- * `<model.method>` or `<model> <method>` positional pair (the engine wants both).
- * @param {string[]} args - positional arguments.
- * @returns {[string, string]} model and method name.
- */
 function splitModelMethod(args) {
   if (args.length >= 2) return [args[0], args[1]];
   const at = String(args[0] ?? '').lastIndexOf('.');
@@ -298,11 +294,6 @@ function splitModelMethod(args) {
   return [String(args[0]).slice(0, at), String(args[0]).slice(at + 1)];
 }
 
-/**
- * `--threshold` query fragment: a typo must fail fast instead of silently taking a default.
- * @param {string|undefined} value - raw flag value.
- * @returns {string} query fragment, empty when the flag is absent.
- */
 function thresholdParam(value) {
   if (value === undefined || value === '') return '';
   const number = Number(value);
@@ -310,19 +301,11 @@ function thresholdParam(value) {
   return `&threshold=${enc(String(number))}`;
 }
 
-/**
- * Filter rows by defining module: pymodel/field/pysearch `--module`.
- * @param {Array<object>} rows - rows that name a `module`.
- * @param {RegExp[]} globs - compiled filter.
- * @param {(row: object) => string[]} modulesOf - modules a row is attributed to.
- * @returns {Array<object>} kept rows.
- */
 function filterByModule(rows, globs, modulesOf) {
   if (globs.length === 0) return rows;
   return rows.filter((row) => modulesOf(row).some((module) => moduleMatches(globs, module)));
 }
 
-/** Modules that define a pymodel field; the effective module comes first when known. */
 function fieldModules(field) {
   const definers = [...new Set((field.definers ?? []).map((definer) => definer.module).filter(Boolean))];
   const declared = Array.isArray(field.modules) && field.modules.length > 0 ? field.modules : [];
@@ -330,25 +313,16 @@ function fieldModules(field) {
   return modules.length > 0 ? modules : ['?'];
 }
 
-/** Modules that define a pymodel method (every definition contributes). */
 function methodModules(method) {
   const defined = [...new Set((method.definitions ?? []).map((definition) => definition.module).filter(Boolean))];
   const modules = [...new Set([method.module, ...defined].filter(Boolean))];
   return modules.length > 0 ? modules : ['?'];
 }
 
-/** True when a field row is defined (effectively or by an override) in a matching module. */
 function fieldInModules(field, globs) {
   return moduleMatches(globs, field.module) || (field.definers ?? []).some((definer) => moduleMatches(globs, definer.module));
 }
 
-/**
- * Apply `--module` to a pymodel payload. `fieldCount` stays the unfiltered total;
- * `moduleFilter` carries the globs and the kept counts.
- * @param {object} payload - pymodel result.
- * @param {string|undefined} value - raw --module value.
- * @returns {object} filtered payload (unchanged without a filter).
- */
 function filterPymodel(payload, value) {
   const globs = moduleGlobs(value);
   if (globs.length === 0) return payload;
@@ -368,12 +342,6 @@ function filterPymodel(payload, value) {
   };
 }
 
-/**
- * Engine facade that adds G2's `onlyInstalled=1` to every read, so no command has
- * to remember it. Idempotent; `state` is forwarded for `doctor`.
- * @param {object} engine - engine facade.
- * @returns {object} facade with the same `state` and a filtered `read`.
- */
 function withOnlyInstalled(engine) {
   if (engine[ONLY_INSTALLED] === true) return engine;
   const facade = {
@@ -387,11 +355,6 @@ function withOnlyInstalled(engine) {
   return facade;
 }
 
-/**
- * Split a one-module-per-line file (`#` comments and blank lines ignored, duplicates dropped).
- * @param {string} text - file contents.
- * @returns {string[]} module names.
- */
 function parseModuleLines(text) {
   const names = text.split(/\r?\n/)
     .map((line) => line.trim())
@@ -399,18 +362,7 @@ function parseModuleLines(text) {
   return [...new Set(names)];
 }
 
-/**
- * The spec's psql query for installed modules; throws with psql's own message.
- * @param {string} db - database name.
- * @param {string} binary - psql executable.
- * @returns {string[]} installed module names, ordered by name.
- */
 function psqlInstalledModules(db, binary) {
-  // Read-only by construction:
-  //  - `-X` skips ~/.psqlrc, which can contain arbitrary commands;
-  //  - the statement is one constant SELECT (no interpolation, db name is argv);
-  //  - PGOPTIONS makes the session read-only and bounds it in time, so even a
-  //    mistake below this line cannot write to the database.
   const fromPsql = execFileSync(binary, [
     '-X', '-q', '-t', '-A', '-v', 'ON_ERROR_STOP=1', '-d', db,
     '-c', "select name from ir_module_module where state='installed' order by name",
@@ -426,14 +378,6 @@ function psqlInstalledModules(db, binary) {
   return parseModuleLines(fromPsql);
 }
 
-/**
- * Resolve G2 install state: `--db`/ODOO_DC_DB runs psql, `--installed`/ODOO_DC_INSTALLED
- * reads a file (`--db` wins when both are given: the live database is the authority).
- * A failure is a warning, never an error: `block.error` says why and the engine sees
- * `installedModules: null` (unknown state).
- * @param {Map<string, string[]>} flags - parsed flags.
- * @returns {{ modules: string[]|null, block: object|null, warning: string|null }} resolution.
- */
 function resolveInstalled(flags) {
   const db = lastFlag(flags, 'db') ?? process.env.ODOO_DC_DB;
   const file = lastFlag(flags, 'installed') ?? process.env.ODOO_DC_INSTALLED;
@@ -468,20 +412,11 @@ function resolveInstalled(flags) {
   }
 }
 
-/** Shape one warning like the payload's own entries (strings, or `{ code, message }` objects). */
 function warningEntry(existing, text) {
   const sample = Array.isArray(existing) ? existing[0] : undefined;
   return sample !== null && typeof sample === 'object' && 'message' in sample ? { code: 'installed-state', message: text } : text;
 }
 
-/**
- * Attach G2's resolution to a command result. Additive only: `installed` and a
- * warning are added, existing keys are never renamed or dropped. Commands that
- * report the block themselves (doctor) are left alone.
- * @param {object} result - command payload.
- * @param {{ block: object|null, warning: string|null }|null} installed - resolution.
- * @returns {object} the payload with `installed`.
- */
 function withInstalled(result, installed) {
   if (installed === null || installed === undefined || installed.block === null) return result;
   if (result === null || typeof result !== 'object' || Array.isArray(result) || 'installed' in result) return result;
@@ -490,13 +425,11 @@ function withInstalled(result, installed) {
   return { ...result, installed: installed.block, warnings };
 }
 
-/** Run one read-only action against the engine; `query` is a URL query string. */
 async function get(engine, query) {
   const params = new URLSearchParams(query);
   const action = params.get('action') ?? 'roots';
   if (!READ_ACTIONS.has(action)) throw usage(`action=${action} is not a read-only action`);
   try {
-    // A JSON round trip keeps the old contract: formatters get plain copies, never live cache objects.
     return JSON.parse(JSON.stringify(await engine.read(action, params)));
   } catch (error) {
     if (!(error instanceof EngineError)) throw error;
@@ -507,7 +440,6 @@ async function get(engine, query) {
 const enc = encodeURIComponent;
 const escAttr = (v) => String(v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 
-/** Serialise a preview tree ({tag, attrs, children, text, highlight}) to indented XML. */
 function treeToXml(node, depth = 0) {
   const pad = '  '.repeat(depth);
   const attrs = Object.entries(node.attrs ?? {}).map(([k, v]) => ` ${k}="${escAttr(v)}"`).join('');
@@ -518,21 +450,18 @@ function treeToXml(node, depth = 0) {
   return `${mark}${pad}<${node.tag}${attrs}>\n${inner}${pad}</${node.tag}>\n`;
 }
 
-/** Drop bulky wireframe data unless --full; the XML form of `composed` replaces it. */
 function slimCompose(payload, full) {
   if (full) return payload;
   const { composed, ...rest } = payload;
   return { ...rest, composedXml: composed ? treeToXml(composed) : null };
 }
 
-/** One view out of a file payload: `source` (the full record) stays; wireframe, raw copy and arch duplicate go. */
 function slimView(view, full) {
   if (full) return view;
   const { preview, sourceRaw, arch, fieldText, ...rest } = view;
   return rest;
 }
 
-/** One view by exact id inside one root. Throws `unknown-view` when this root lacks it. */
 async function viewInRoot(engine, root, xmlId) {
   const found = await get(engine, `action=search&root=${enc(root.id)}&q=${enc(xmlId)}`);
   const hit = (found.items ?? []).find((v) => v.xmlId === xmlId || v.id === xmlId);
@@ -543,10 +472,6 @@ async function viewInRoot(engine, root, xmlId) {
   return { detail, view, hit };
 }
 
-/**
- * Try `run(root)` on each root until one has the id. Only "not found" errors move on;
- * every other error is rethrown. When all roots miss, the error names the roots tried.
- */
 async function firstRootWith(roots, what, run) {
   let lastError;
   for (const root of roots) {
@@ -562,14 +487,12 @@ async function firstRootWith(roots, what, run) {
   throw Object.assign(new Error(`${what} not found (roots tried: ${tried})${lastError ? ` — ${lastError.message}` : ''}`), { exitCode: 1, code: lastError?.code ?? 'not-found' });
 }
 
-/** Index every root other than `keep`, so cross-root type resolution is populated (idempotent, cached). */
 async function indexOtherRoots(engine, roots, keep) {
   for (const root of roots) {
     if (root.id !== keep.id) await get(engine, `action=index&root=${enc(root.id)}`);
   }
 }
 
-/** Search one root; when custom extension views have unresolved types, index the other roots and retry once. */
 async function searchRoot(engine, roots, root, q, type, refresh, scope = '') {
   const query = `action=search&root=${enc(root.id)}&q=${enc(q)}${type ? `&type=${enc(type)}` : ''}${scope}${refresh}`;
   let result = await get(engine, query);
@@ -580,10 +503,8 @@ async function searchRoot(engine, roots, root, q, type, refresh, scope = '') {
   return result;
 }
 
-/** Roots whose data/demo skip count was already reported in this process. */
 const warnedDataSkips = new Set();
 
-/** `impact`: all that a change to one view can affect. */
 async function impact(engine, roots, xmlId) {
   const { root, value } = await firstRootWith(roots, `view ${xmlId}`, async (r) => {
     const rel = await get(engine, `action=related&root=${enc(r.id)}&xmlId=${enc(xmlId)}`);
@@ -606,8 +527,6 @@ async function impact(engine, roots, xmlId) {
   if ((value.duplicateChildren ?? 0) > 0) warnings.push(`${value.duplicateChildren} duplicate module copy(ies) collapsed to one xml id; the child paths list every copy`);
   if ((value.childrenTotal ?? 0) > (value.children ?? []).length) warnings.push(`direct inheritor list capped at ${(value.children ?? []).length} of ${value.childrenTotal}; childrenTotal has the real count`);
   if ((inherited.skippedDataFiles ?? 0) > 0 && !warnedDataSkips.has(owner.id)) {
-    // Correctness signal, but it is identical for every impact in one process:
-    // print it once per root per invocation instead of on every batch line.
     warnedDataSkips.add(owner.id);
     warnings.push(`${inherited.skippedDataFiles} data/demo XML file(s) are outside the view index; views declared there are not listed`);
   }
@@ -633,18 +552,166 @@ async function impact(engine, roots, xmlId) {
   };
 }
 
-/** True when a flow field name is the field itself or a path through it (`order_line.price_total`). */
-/** `field`: where a model field is defined, shown and used. */
+const WRITE_ENTRY_POINTS = new Set(['create', 'write', '_create', '_write']);
+
+async function scanCreateWriteOverrides(engine, root, model, field, flags) {
+  let payload;
+  try {
+    payload = await get(engine, `action=pymodel&root=${enc(root.id)}&model=${enc(model)}`);
+  } catch {
+    return [];
+  }
+  const quoted = new RegExp(`['"]${field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]`);
+  const globs = moduleGlobs(lastFlag(flags, 'module'));
+  const hits = [];
+  for (const method of payload.methods ?? []) {
+    if (!WRITE_ENTRY_POINTS.has(method.name)) continue;
+    for (const def of method.definitions ?? []) {
+      if (!moduleMatches(globs, def.module)) continue;
+      const source = readMethodSource(root, def);
+      if (source === null) continue;
+      const mentions = [];
+      source.text.split('\n').forEach((line, offset) => {
+        if (quoted.test(line)) mentions.push(`L${source.start + offset}`);
+      });
+      if (mentions.length > 0) hits.push({ method: method.name, module: def.module, file: def.file, line: def.line, mentions: mentions.slice(0, 6) });
+    }
+  }
+  return hits;
+}
+
+function readMethodSource(root, def) {
+  const candidates = [join(root.path, def.file), join(root.path, '..', def.file), join(root.path, '..', '..', def.file)];
+  const file = candidates.find((candidate) => existsSync(candidate));
+  if (file === undefined) return null;
+  let lines;
+  try {
+    lines = readFileSync(file, 'utf8').split('\n');
+  } catch {
+    return null;
+  }
+  const first = Math.max(0, def.line - 1);
+  let defLine = first;
+  while (defLine < lines.length && !/^\s*(async\s+)?def\s/.test(lines[defLine])) defLine += 1;
+  if (defLine >= lines.length) return null;
+  const indent = lines[defLine].match(/^\s*/)[0].length;
+  let end = defLine + 1;
+  while (end < lines.length) {
+    const text = lines[end];
+    if (text.trim() !== '' && text.match(/^\s*/)[0].length <= indent && !text.trim().startsWith('#')) break;
+    end += 1;
+  }
+  return { start: defLine + 1, text: lines.slice(defLine, end).join('\n') };
+}
+
+function userFieldRefs(domain) {
+  return [...new Set([...String(domain ?? '').matchAll(/\buser\.(\w+)/g)].map((match) => match[1]))];
+}
+
+async function modelFieldTypes(engine, root, model, cache) {
+  if (cache.has(model)) return cache.get(model);
+  let fields = new Map();
+  try {
+    const payload = await get(engine, `action=pymodel&root=${enc(root.id)}&model=${enc(model)}`);
+    fields = new Map((payload.fields ?? []).map((field) => [field.name, field]));
+  } catch {
+  }
+  cache.set(model, fields);
+  return fields;
+}
+
+async function activeSensitiveUserFields(engine, root, domain, cache) {
+  const refs = userFieldRefs(domain);
+  if (refs.length === 0) return [];
+  const userFields = await modelFieldTypes(engine, root, 'res.users', cache);
+  const out = [];
+  for (const name of refs) {
+    const field = userFields.get(name);
+    if (field === undefined || !/^(Many2many|One2many)$/.test(String(field.fieldType ?? ''))) continue;
+    const comodel = field.comodel;
+    if (typeof comodel !== 'string' || comodel.length === 0) continue;
+    const comodelFields = await modelFieldTypes(engine, root, comodel, cache);
+    if (comodelFields.has('active')) out.push({ field: name, comodel });
+  }
+  return out;
+}
+
+async function explainAccess(engine, root, scopeParam, refreshParam, model, opArg) {
+  const ops = { r: 'read', w: 'write', c: 'create', u: 'unlink', read: 'read', write: 'write', create: 'create', unlink: 'unlink', delete: 'unlink' };
+  const operation = ops[String(opArg ?? 'read').toLowerCase()];
+  if (operation === undefined) throw usage('explain-access operation must be read, write, create or unlink (or r/w/c/u)');
+  const trace = await get(engine, `action=sectrace&root=${enc(root.id)}&kind=model&id=${enc(model)}${scopeParam}${refreshParam}`);
+  const cache = new Map();
+  const acl = (trace.groups ?? []).filter((group) => group.perms?.[operation]).map((group) => ({ group: group.global ? '(everyone)' : group.group, alsoGrantedTo: group.grantedAlsoTo ?? [] }));
+  const applying = (trace.rules ?? []).filter((rule) => rule.active !== false && rule.perms?.[operation]);
+  const describe = async (rule) => ({
+    xmlId: rule.xmlId, domain: rule.domain, groups: rule.groups ?? [], file: `${rule.file}:${rule.line}`,
+    userX2many: (await activeSensitiveUserFields(engine, root, rule.domain, cache)).map((entry) => entry.field),
+  });
+  const globalRules = [];
+  const groupRules = [];
+  for (const rule of applying) (rule.global ? globalRules : groupRules).push(await describe(rule));
+  const notes = [];
+  if (acl.length === 0) notes.push(`No ir.model.access row grants ${operation}: any non-admin user is refused before record rules run.`);
+  if (globalRules.length > 0) notes.push('Global rules are ANDed with everything else: failing any one refuses the operation, and adding groups cannot bypass them.');
+  if (groupRules.length > 0) notes.push('Group rules are ORed across the groups a user belongs to; a user in none of those groups is not restricted by them.');
+  if (globalRules.some((rule) => rule.userX2many.length > 0)) notes.push('A global rule reads a user x2many whose comodel is archivable: records archived there drop out of the list and their rows turn unreadable. See `odoo-dc lint rules`.');
+  notes.push('The popup text is the same whether an ACL row, a global rule or a group rule refused; this list is the candidate set, not a verdict (no record data is read).');
+  return { model: trace.model, operation, acl, globalRules, groupRules, notes };
+}
+
+async function lintRules(engine, root, scopeParam, modelFilter) {
+  const payload = await get(engine, `action=secrules&root=${enc(root.id)}${scopeParam}`);
+  const cache = new Map();
+  const wanted = modelFilter === undefined ? null : String(modelFilter).replace(/[.\s]+/g, '_').toLowerCase();
+  const findings = [];
+  let checked = 0;
+  for (const rule of payload.rules ?? []) {
+    if (rule.active === false) continue;
+    if (wanted !== null && rule.modelKey !== wanted) continue;
+    checked += 1;
+    for (const hit of await activeSensitiveUserFields(engine, root, rule.domain, cache)) {
+      findings.push({
+        code: 'x2many-active-test',
+        xmlId: rule.xmlId, model: rule.model, file: rule.file, line: rule.line, global: rule.global,
+        message: `domain reads user.${hit.field} (x2many to ${hit.comodel}, which has an active field): archived ${hit.comodel} records are hidden from that list, so rows tied to them become unreadable${rule.global ? ' for everyone (global rule)' : ''}. Prefer deprecating over archiving, or read the list with active_test=False.`,
+      });
+    }
+  }
+  const warnings = ['static check on rule domains and field metadata only; it does not read record data'];
+  return { checked, findings, warnings };
+}
+
+function testCommand(base, module, db) {
+  if (!/^\w+$/.test(module)) throw usage('test-cmd needs a plain module technical name');
+  const conf = (() => {
+    try {
+      return readdirSync(base).filter((name) => name.endsWith('.conf')).sort()[0];
+    } catch {
+      return undefined;
+    }
+  })();
+  const odooBin = ['odoo/odoo-bin', 'odoo-bin'].find((rel) => existsSync(join(base, rel))) ?? 'odoo/odoo-bin';
+  const python = existsSync(join(base, 'venv/bin/python')) ? 'venv/bin/python' : 'python3';
+  const database = db ?? '<dev-db>';
+  const parts = [python, odooBin, ...(conf !== undefined ? ['-c', conf] : []), '-d', database, '-u', module, '--test-enable', '--test-tags', `/${module}`, '--no-http', '--stop-after-init'];
+  const warnings = [];
+  if (db === undefined) warnings.push('no --db (or ODOO_DC_DB): replace <dev-db> with a development database');
+  if (/uat|prod|live/i.test(database)) warnings.push(`"${database}" looks like a non-development database; -u rewrites module data, use a dev copy`);
+  if (conf === undefined) warnings.push('no *.conf found in the base directory; add -c <file>');
+  warnings.push('never run two -u processes against one database');
+  return { module, database, command: parts.join(' '), parts, warnings };
+}
+
 async function fieldReport(engine, roots, model, field, flags) {
   const num = (k, d) => { const v = Number.parseInt(flags.get(k)?.at(-1) ?? '', 10); return Number.isFinite(v) && v > 0 ? v : d; };
   const maxFiles = num('max-files', 60);
   const requestedMethods = Number.parseInt(flags.get('max-methods')?.at(-1) ?? '', 10);
   const first = roots[0];
   const methodLimit = Number.isFinite(requestedMethods) && requestedMethods > 0 ? `&maxMethods=${enc(String(requestedMethods))}` : '';
-  // One scoped pass: field definition plus the flow of every method of the model.
-  const flowReport = await get(engine, `action=modelflows&root=${enc(first.id)}&model=${enc(model)}&field=${enc(field)}${methodLimit}&scanWriters=1`);
+  const refresh = flags.has('refresh') ? '&refresh=1' : '';
+  const flowReport = await get(engine, `action=modelflows&root=${enc(first.id)}&model=${enc(model)}&field=${enc(field)}${methodLimit}&scanWriters=1${refresh}`);
 
-  // Views: search each root by "<model> <field>", then confirm the field is in the view arch.
   const views = [];
   const viewErrors = [];
   let filesChecked = 0;
@@ -676,20 +743,25 @@ async function fieldReport(engine, roots, model, field, flags) {
     name: row.name, roles: row.roles, module: row.module, file: `${row.file}:${row.line}`, installed: row.installed ?? null,
   }));
   const externalWriters = (flowReport.externalWriters ?? []).map((row) => ({
-    model: row.model, method: row.name, roles: row.roles, module: row.module, file: `${row.file}:${row.line}`, installed: row.installed ?? null,
+    model: row.model, method: row.name, kind: row.kind ?? 'relation-flow', roles: row.roles, module: row.module, file: `${row.file}:${row.line}`, installed: row.installed ?? null,
   }));
-  // --module keeps the definers/methods whose module matches; views carry no module,
-  // so they stay (the xml id prefix is not a reliable module name).
   const globs = moduleGlobs(lastFlag(flags, 'module'));
   const definers = (flowReport.definition.definers ?? []).filter((definer) => moduleMatches(globs, definer.module));
   const keptMethods = filterByModule(methods, globs, (row) => [row.module]);
 
+  const createWriteOverrides = await scanCreateWriteOverrides(engine, roots[0], model, field, flags);
+
   const warnings = [];
   if (externalWriters.length > 0) {
-    warnings.push(`writes also come from ${[...new Set(externalWriters.map((row) => row.model))].join(', ')} (relation fields pointing at ${model}); see externalWriters`);
+    const relModels = [...new Set(externalWriters.filter((row) => (row.kind ?? 'relation-flow') === 'relation-flow').map((row) => row.model))];
+    const envSqlKinds = [...new Set(externalWriters.filter((row) => row.kind && row.kind !== 'relation-flow').map((row) => row.kind))];
+    const parts = [];
+    if (relModels.length > 0) parts.push(`relation fields on ${relModels.join(', ')}`);
+    if (envSqlKinds.length > 0) parts.push(`static ${envSqlKinds.join('/')}`);
+    warnings.push(`writes also come from ${parts.join(' and ')}; see externalWriters`);
   }
   if (keptMethods.every((row) => !(row.roles ?? []).includes('write')) && externalWriters.length === 0) {
-    warnings.push('no writer found among the model methods or through a relation field; env()/search() writes are not scanned');
+    warnings.push('no static writer found among model methods, relation fields, env[model].write/create, or cr.execute SQL; dynamic writes remain unscanned');
   }
   if (viewsTruncated) warnings.push(`view search truncated (max ${maxFiles} files); raise --max-files`);
   if (flowReport.truncated) warnings.push(`only ${flowReport.analysed} of ${flowReport.total} methods analysed; raise --max-methods`);
@@ -708,12 +780,12 @@ async function fieldReport(engine, roots, model, field, flags) {
       inverse: flowReport.definition.inverse ?? '',
       definers,
     },
-    // G4: the engine reports the relational check next to `definition`, not inside it.
     relation: flowReport.relation ?? flowReport.definition.relation ?? null,
     filtered: flowReport.filtered ?? 0,
     computeMethod: flowReport.computeMethod ?? null,
     views,
     methods: keptMethods,
+    createWriteOverrides,
     externalWriters,
     ...(globs.length > 0 ? { moduleFilter: { globs: String(lastFlag(flags, 'module')).split(',').map((glob) => glob.trim()).filter(Boolean), definers: definers.length, definerTotal: (flowReport.definition.definers ?? []).length, methods: keptMethods.length } } : {}),
     errors: viewErrors,
@@ -721,13 +793,6 @@ async function fieldReport(engine, roots, model, field, flags) {
   };
 }
 
-/**
- * Group rows by module name, in module-name order. One row can land in several
- * groups (a field with several definers, a method with several definitions).
- * @param {Array<object>} rows - rows to group.
- * @param {(row: object) => string[]} modulesOf - modules one row belongs to.
- * @returns {Map<string, Array<object>>} groups.
- */
 function groupByModules(rows, modulesOf) {
   const groups = new Map();
   for (const row of rows) {
@@ -736,14 +801,6 @@ function groupByModules(rows, modulesOf) {
   return new Map([...groups.entries()].sort(([left], [right]) => left.localeCompare(right)));
 }
 
-/**
- * Print `module (n): a, b, …` lines for a grouped list, bounded by `limit` rows (G6).
- * @param {string[]} lines - output buffer.
- * @param {Map<string, Array<object>>} groups - from groupByModules.
- * @param {number} limit - rows to print.
- * @param {(row: object) => string} labelOf - row label.
- * @returns {number} hidden row count.
- */
 function groupedLines(lines, groups, limit, labelOf, noteOf = null) {
   if (groups.size === 0) {
     lines.push('  (none)');
@@ -764,25 +821,15 @@ function groupedLines(lines, groups, limit, labelOf, noteOf = null) {
   return hidden;
 }
 
-/**
- * G2 group-header marker: say when every row in one module group belongs to a
- * module the database reports as uninstalled, so a grouped brief cannot make a
- * disabled module look live.
- * @param {string} module - group module.
- * @param {Array<object>} rows - rows of that group.
- * @returns {string} `'  uninstalled'` or ''.
- */
 function installedNote(module, rows) {
   const states = rows.flatMap((row) => [
     row.installed,
     ...(Array.isArray(row.definers) ? row.definers : []).filter((definer) => definer.module === module).map((definer) => definer.installed),
-    // A field row's `definitions` is a count; only a method row carries the list.
     ...(Array.isArray(row.definitions) ? row.definitions : []).filter((definition) => definition.module === module).map((definition) => definition.installed),
   ]).filter((state) => state === true || state === false);
   return states.length > 0 && states.every((state) => state === false) ? '  uninstalled' : '';
 }
 
-/** Brief markers of one definer row: `effective` and install state (G1/G2). */
 function definerMarkers(definer) {
   const marks = [];
   if (definer.effective === true) marks.push('effective');
@@ -791,11 +838,17 @@ function definerMarkers(definer) {
   return marks.join(' ');
 }
 
-/** Compact text for `--format brief`; `null` means the command has no brief form. */
 function toBrief(cmd, r, flags = new Map()) {
   const lines = [];
   const limit = briefLimit(flags);
-  if (cmd === 'search') {
+  if (cmd === 'roots') {
+    const list = r.roots ?? [];
+    lines.push(`roots (${list.length}):`);
+    for (const rt of list) {
+      const subs = (rt.subfolders ?? []).map((s) => `${s.name}${s.inConf ? '*' : ''}`).join(', ');
+      lines.push(`  ${rt.label}\t${rt.path}${subs ? `\t[${subs}]` : ''}`);
+    }
+  } else if (cmd === 'search') {
     for (const v of r.items ?? []) lines.push([v.xmlId, v.model, `${v.type}${v.mode === 'extension' ? ' (ext)' : ''}`, `${v.file}:${v.line}`, v.rootLabel ?? ''].filter((part) => part !== '').join('\t'));
     if (r.truncated) lines.push(truncationLine(r.total, (r.items ?? []).length, 'raise --limit'));
     for (const w of r.warnings ?? []) lines.push(`WARNING ${w}`);
@@ -835,7 +888,6 @@ function toBrief(cmd, r, flags = new Map()) {
     const issues = relation?.issues ?? [];
     if (issues.length > 0) {
       lines.push(`relation: ${issues.length} issue(s)`);
-      // Same text the payload warning carries, so the brief reads like `WARNING <code>: …`.
       for (const issue of issues) lines.push(`WARNING ${issue.code}: ${issue.message ?? ''}`.trimEnd());
     } else if (relation !== null) lines.push('relation: ok');
     const filteredLine = installedFilterLine(r.filtered);
@@ -844,6 +896,11 @@ function toBrief(cmd, r, flags = new Map()) {
     lines.push(`views (${views.length}):`);
     for (const v of views.slice(0, limit)) lines.push(`  ${v.xmlId}\t${v.type}${v.mode === 'extension' ? ' (ext)' : ''}\t${v.file}`);
     if (views.length > limit) lines.push(`  ${hiddenHint(views.length - limit, 'raise --limit or narrow with --module')}`);
+    const overrides = r.createWriteOverrides ?? [];
+    if (overrides.length > 0) {
+      lines.push(`create/write overrides touching the field (${overrides.length}):`);
+      for (const o of overrides) lines.push(`  ${o.method}\t${o.module}\t${o.file}:${o.line}\t${o.mentions.join(' ')}`);
+    }
     const methods = r.methods ?? [];
     lines.push(`methods (${methods.length}):`);
     for (const m of methods.slice(0, limit)) lines.push(`  ${m.name}\t${(m.roles ?? []).join('+')}\t${m.file ?? ''}${m.installed === false ? '\tuninstalled' : ''}`);
@@ -852,7 +909,6 @@ function toBrief(cmd, r, flags = new Map()) {
       lines.push(`external writers (${r.externalWriters.length}):`);
       for (const m of r.externalWriters.slice(0, limit)) lines.push(`  ${m.model}.${m.method}\t${(m.roles ?? []).join('+')}\t${m.file ?? ''}${m.installed === false ? '\tuninstalled' : ''}`);
     }
-    // Relation issues already reach `warnings`; print each issue once, not twice.
     const issuePrefixes = issues.map((issue) => `${issue.code}: `);
     for (const e of r.errors ?? []) lines.push(`ERROR ${e.file ?? e.method}: ${e.error}`);
     for (const w of r.warnings ?? []) if (!issuePrefixes.some((prefix) => String(w).startsWith(prefix))) lines.push(`WARNING ${w}`);
@@ -906,8 +962,6 @@ function toBrief(cmd, r, flags = new Map()) {
     const python = counts.python ?? 0;
     const views = counts.views ?? 0;
     const serverActions = counts.serverActions ?? 0;
-    // A call whose receiver is a local variable cannot be tied to the model, so the
-    // row is `certain: false`; the count is reported rather than hidden.
     const uncertain = counts.uncertain ?? items.filter((item) => item.kind === 'python' && item.certain === false).length;
     lines.push(`${r.model ? `${r.model}.` : ''}${r.method ?? r.name ?? '?'}  ${python} python${uncertain > 0 ? ` (${uncertain} uncertain)` : ''}  ${views} view${views === 1 ? '' : 's'}  ${serverActions} server action${serverActions === 1 ? '' : 's'}`);
     const shown = items.slice(0, limit);
@@ -924,7 +978,6 @@ function toBrief(cmd, r, flags = new Map()) {
     const filteredLine = installedFilterLine(r.filtered);
     if (filteredLine !== null) lines.push(filteredLine);
     for (const w of r.warnings ?? []) lines.push(`WARNING ${w}`);
-    // The engine may already explain uncertain rows; never print the caveat twice.
     const caveatSeen = (r.warnings ?? []).some((w) => String(w).includes('certain=false'));
     if (uncertain > 0 && !caveatSeen) lines.push(`WARNING ${uncertain} python caller(s) use an unresolved receiver; they are listed with certain=false`);
   } else if (cmd === 'dupes') {
@@ -964,12 +1017,21 @@ function toBrief(cmd, r, flags = new Map()) {
       lines.push(`  ${row.label}\t${row.path}\tfiles ${row.stats.files}\tviews ${row.stats.views}\tactions ${row.stats.actions}\tmodules ${row.stats.modules}\tskippedData ${row.stats.skippedData}`);
     }
     lines.push(`totals: files ${r.totals.files}  views ${r.totals.views}  actions ${r.totals.actions}  modules ${r.totals.modules}`);
-    lines.push(`cache: ${r.cache.dir}  ${r.cache.enabled ? 'on' : 'off'}  ${r.cache.files} file(s)  ${(r.cache.bytes / 1048576).toFixed(1)} MB  (view ${r.cache.viewFiles}, python ${r.cache.pyFiles})`);
+    lines.push(`cache: ${r.cache.dir}  ${r.cache.enabled ? 'on' : 'off'}  ${r.cache.files} file(s)  ${(r.cache.bytes / 1048576).toFixed(1)} MB  (view ${r.cache.viewFiles}, python ${r.cache.pyFiles}, sec ${r.cache.secFiles ?? 0}, xmlid ${r.cache.xmlidFiles ?? 0})`);
     if (r.cache.pruned.files > 0) lines.push(`pruned: ${r.cache.pruned.files} file(s)  ${(r.cache.pruned.bytes / 1048576).toFixed(1)} MB`);
     const installed = r.installed;
     if (installed === undefined || installed.source === null) lines.push('installed: unknown (pass --db <name> or --installed <file>)');
     else lines.push(`installed: ${installed.source === 'db' ? `db ${installed.db ?? '?'}` : `file ${installed.file ?? '?'}`}  ${installed.count} module(s)${installed.error ? `  ERROR ${installed.error}` : ''}`);
     for (const warning of r.warnings) lines.push(`WARNING ${warning}`);
+  } else if (cmd === 'compose') {
+    const hdr = r.target ?? r.base ?? (r.chain ?? [])[0] ?? {};
+    const viewCount = (r.chain ?? r.views ?? []).length;
+    const filter = r.xpathFilter ? `  xpath=${r.xpathFilter.expr} (${r.xpathFilter.matches} match${r.xpathFilter.matches === 1 ? '' : 'es'})` : '';
+    lines.push(`${hdr.xmlId ?? r.xmlId ?? '?'}  [${hdr.type ?? '?'}] ${hdr.model || '(no model)'}  views=${viewCount}  complete=${r.complete !== false ? 'yes' : 'no'}${r.skippedTotal ? `  skipped=${r.skippedTotal}` : ''}${filter}`);
+    if (r.composedXml) lines.push(r.composedXml.replace(/\n$/, ''));
+    else lines.push('(empty)');
+    for (const s of r.skipped ?? []) lines.push(`SKIPPED ${s.xmlId ?? ''} ${s.reason ?? ''} ${s.expr ?? ''}`.trimEnd());
+    for (const w of r.warnings ?? []) lines.push(`WARNING ${w}`);
   } else if (cmd === 'related') {
     const tgt = r.target ?? {};
     lines.push(`${tgt.xmlId}  [${tgt.type ?? '?'}] ${tgt.model || '(no model)'}  ${tgt.file}:${tgt.line}`);
@@ -1000,6 +1062,75 @@ function toBrief(cmd, r, flags = new Map()) {
     lines.push(`gates (${r.gates.length}):`);
     for (const g of r.gates) lines.push(`  ${g.kind}\t${g.owner}${g.tag ? ` <${g.tag}>` : ''}${g.negated ? ' (excluded)' : ''}\t${g.file}:${g.line}`);
     for (const w of r.warnings) lines.push(`WARNING ${w.message}`);
+  } else if (cmd === 'acl' && r.rulesOnly === true) {
+    lines.push(`${r.model}  (${r.key})  rules only`);
+    lines.push(`rules (${r.rules.length}):`);
+    for (const x of r.rules) lines.push(`  ${x.xmlId}\t${x.global ? 'GLOBAL' : x.groups.join(',')}\t${permText(x.perms)}\t${x.domain}`);
+    for (const w of r.warnings) lines.push(`WARNING ${w.message}`);
+  } else if (cmd === 'explain-access') {
+    lines.push(`${r.model}  op=${r.operation}`);
+    lines.push(`acl granting ${r.operation} (${r.acl.length}): ${r.acl.map((a) => a.group).join(', ') || 'NONE'}`);
+    lines.push(`global rules, all must pass (${r.globalRules.length}):`);
+    for (const x of r.globalRules) lines.push(`  ${x.xmlId}\t${x.domain}${x.userX2many.length ? `\t[reads user.${x.userX2many.join(', user.')}]` : ''}`);
+    lines.push(`group rules, any may pass (${r.groupRules.length}):`);
+    for (const x of r.groupRules) lines.push(`  ${x.xmlId}\t${x.groups.join(',')}\t${x.domain}`);
+    for (const n of r.notes) lines.push(`NOTE ${n}`);
+  } else if (cmd === 'lint') {
+    const label = r.check ?? 'rules';
+    lines.push(`lint ${label}: ${r.checked} checked, ${(r.findings ?? []).length} finding(s)${r.truncated ? ` (showing ${(r.findings ?? []).length} of ${r.total})` : ''}`);
+    if (r.summary !== undefined) {
+      lines.push(`  by check: ${Object.entries(r.summary).map(([k, v]) => `${k}=${v}`).join('  ')}`);
+    }
+    for (const f of (r.findings ?? []).slice(0, limit)) {
+      const target = f.xmlId || (f.method ? `${f.model}.${f.method}` : f.model) || f.module || '-';
+      lines.push(`  ${f.code}\t${target}\t${f.file}:${f.line}\n    ${f.message}`);
+    }
+    if ((r.findings ?? []).length > limit) lines.push(hiddenHint(r.findings.length - limit, 'raise --limit or narrow with --module'));
+    for (const w of r.warnings ?? []) lines.push(`WARNING ${w}`);
+  } else if (cmd === 'xmlid') {
+    if (r.mode === 'exact') {
+      lines.push(`xmlid ${r.query}  definitions=${r.totalDefinitions ?? (r.definitions ?? []).length}  references=${r.totalReferences ?? (r.references ?? []).length}`);
+      lines.push('definitions:');
+      for (const d of (r.definitions ?? []).slice(0, limit)) {
+        lines.push(`  ${d.xmlId}\t${d.model || d.tag}\t${d.file}:${d.line}${d.installed === false ? '\tuninstalled' : ''}`);
+      }
+      if ((r.references ?? []).length > 0) {
+        lines.push(`references (${r.totalReferences ?? r.references.length}):`);
+        for (const ref of r.references.slice(0, limit)) {
+          lines.push(`  ${ref.kind}\t${ref.owner || ref.module}\t${ref.file}:${ref.line}${ref.installed === false ? '\tuninstalled' : ''}`);
+        }
+        if ((r.totalReferences ?? r.references.length) > limit) lines.push(`  ${hiddenHint((r.totalReferences ?? r.references.length) - limit, 'raise --limit')}`);
+      }
+    } else {
+      const items = r.items ?? [];
+      lines.push(`xmlid search "${r.query}"  ${r.total ?? items.length} hit(s)${r.truncated ? ` (showing ${items.length})` : ''}`);
+      for (const d of items.slice(0, limit)) {
+        lines.push(`  ${d.xmlId}\t${d.model || d.tag}\t${d.file}:${d.line}${d.installed === false ? '\tuninstalled' : ''}`);
+      }
+    }
+    const filteredLine = installedFilterLine(r.filtered);
+    if (filteredLine !== null) lines.push(filteredLine);
+    for (const w of r.warnings ?? []) lines.push(`WARNING ${w}`);
+  } else if (cmd === 'routes') {
+    const c = r.counts ?? {};
+    const items = r.items ?? [];
+    lines.push(`routes ${r.query ? `"${r.query}" ` : ''}(http=${c.http ?? 0} owl=${c.owl ?? 0}, total=${r.total ?? items.length})`);
+    for (const item of items.slice(0, limit)) {
+      if (item.kind === 'http') {
+        const meth = (item.methods ?? []).length > 0 ? `[${item.methods.join(',')}] ` : '';
+        lines.push(`  http\t${(item.paths ?? []).join(', ')}\t${meth}type=${item.type} auth=${item.auth}\t${item.module}.${item.className}.${item.method}\t${item.file}:${item.line}`);
+      } else {
+        const extra = item.template ? ` template=${item.template}` : item.inherit ? ` inherit=${item.inherit}` : item.category ? ` cat=${item.category}` : '';
+        lines.push(`  ${item.kind}\t${item.name}${extra}\t${item.module}\t${item.file}:${item.line}`);
+      }
+    }
+    if (items.length > limit) lines.push(hiddenHint(items.length - limit, 'raise --limit or narrow with --module'));
+    const filteredLine = installedFilterLine(r.filtered);
+    if (filteredLine !== null) lines.push(filteredLine);
+    for (const w of r.warnings ?? []) lines.push(`WARNING ${w}`);
+  } else if (cmd === 'test-cmd') {
+    lines.push(r.command);
+    for (const w of r.warnings) lines.push(`WARNING ${w}`);
   } else if (cmd === 'acl') {
     lines.push(`${r.model}  (${r.key})`);
     lines.push(`acl (${r.groups.length}):`);
@@ -1011,6 +1142,42 @@ function toBrief(cmd, r, flags = new Map()) {
     lines.push(`used by (${r.used.length}): ${r.used.slice(0, limit).map((u) => `${u.kind}:${u.xmlId}${u.gated ? '*' : ''}`).join(', ') || '-'}`);
     if (r.used.length > limit) lines.push(`  ${hiddenHint(r.used.length - limit, 'raise --limit')}`);
     for (const w of r.warnings) lines.push(`WARNING ${w.message}`);
+  } else if (cmd === 'triggers') {
+    const c = r.counts ?? {};
+    const items = r.items ?? [];
+    lines.push(`${r.model}.${r.field}  triggers=${r.total ?? items.length} (depends=${c.depends ?? 0} onchange=${c.onchange ?? 0} constrains=${c.constrains ?? 0} related=${c.related ?? 0} inverse=${c.inverse ?? 0}${c.transitive ? ` transitive=${c.transitive}` : ''})  depth<=${r.maxDepth ?? 3}`);
+    for (const item of items.slice(0, limit)) {
+      const target = item.method ? `${item.model}.${item.method}` : `${item.model}.${item.field}`;
+      const comp = (item.computes ?? []).length > 0 && item.kind === 'depends' ? ` -> ${item.computes.join(',')}` : '';
+      const via = item.via ? `  via ${item.via}` : '';
+      lines.push(`  d${item.depth} ${item.kind}\t${target}${comp}\t(${item.path})\t${item.file}:${item.line}${via}${item.installed === false ? '\tuninstalled' : ''}`);
+    }
+    if (items.length > limit) lines.push(hiddenHint(items.length - limit, 'raise --limit or narrow with --module'));
+    const filteredLine = installedFilterLine(r.filtered);
+    if (filteredLine !== null) lines.push(filteredLine);
+    for (const w of r.warnings ?? []) lines.push(`WARNING ${w}`);
+  } else if (cmd === 'grep') {
+    const items = r.items ?? [];
+    lines.push(`grep /${r.pattern}/${r.ignoreCase ? 'i' : ''}  ${items.length} hit(s) in ${r.filesMatched ?? 0}/${r.filesScanned ?? 0} file(s)${r.filteredModules ? `  (${r.filteredModules} module(s) skipped)` : ''}`);
+    for (const hit of items.slice(0, limit)) {
+      const ctx = hit.context ? `[${hit.context}]` : '';
+      lines.push(`  ${hit.file}:${hit.line}\t${ctx}\t${hit.text}`);
+    }
+    if (r.truncated) lines.push(hiddenHint(0, 'truncated; raise --limit or narrow with --module/--in').replace('… 0 more', '… truncated'));
+    for (const w of r.warnings ?? []) lines.push(`WARNING ${w}`);
+  } else if (cmd === 'module') {
+    const m = r.manifest ?? {};
+    const c = r.counts ?? {};
+    lines.push(`${r.module}  ${m.name || ''}${m.version ? `  v${m.version}` : ''}  [${r.root?.label ?? ''}]  ${r.path}${r.installed === true ? '  installed' : r.installed === false ? '  uninstalled' : ''}`);
+    if (m.summary) lines.push(`summary: ${m.summary}`);
+    lines.push(`depends (${(r.depends ?? []).length}, closure ${(r.dependsClosure ?? []).length}): ${(r.depends ?? []).map((d) => `${d.module}${d.found === false ? ' (missing)' : ''}`).join(', ') || '-'}`);
+    lines.push(`depended by (${(r.dependedBy ?? []).length} direct, ${(r.dependedByTransitive ?? []).length} transitive): ${(r.dependedBy ?? []).slice(0, limit).map((d) => d.module).join(', ') || '-'}`);
+    if ((r.dependedBy ?? []).length > limit) lines.push(`  ${hiddenHint(r.dependedBy.length - limit, 'raise --limit')}`);
+    lines.push(`counts: models=${c.modelsDefined ?? 0} (+${c.modelsExtended ?? 0} ext)  fields=${c.fields ?? 0}  methods=${c.methods ?? 0}  views=${c.views ?? 0}  actions=${c.actions ?? 0}  data=${c.dataFiles ?? 0}`);
+    if ((r.modelsDefined ?? []).length > 0) lines.push(`defines: ${r.modelsDefined.slice(0, limit).join(', ')}`);
+    if ((r.modelsExtended ?? []).length > 0) lines.push(`extends: ${r.modelsExtended.slice(0, limit).join(', ')}`);
+    if ((m.data ?? []).length > 0) lines.push(`data: ${m.data.slice(0, limit).join(', ')}`);
+    for (const w of r.warnings ?? []) lines.push(`WARNING ${w}`);
   } else if (cmd === 'gate') {
     const a = r.artifact;
     lines.push(`${a.xmlId}  [${a.kind}] ${a.model || '-'}  ${a.file}:${a.line}${a.action ? `  action=${a.action}` : ''}`);
@@ -1024,7 +1191,6 @@ function toBrief(cmd, r, flags = new Map()) {
   return `${lines.join('\n')}\n`;
 }
 
-/** Detect the Odoo version of one workspace (`<ws>/odoo/odoo/release.py` first). */
 function detectWorkspaceVersion(workspace) {
   for (const rel of ['odoo/odoo/release.py', 'odoo/release.py', 'release.py']) {
     try {
@@ -1032,28 +1198,28 @@ function detectWorkspaceVersion(workspace) {
       const match = /version_info\s*=\s*\((\d+),\s*(\d+)/.exec(text);
       if (match !== null) return Number(`${match[1]}.${match[2]}`);
     } catch {
-      // try the next layout
     }
   }
   return null;
 }
 
-/** The `--format` choice: `json` (pretty, default), `compact` or `brief`. */
 function formatChoice() {
-  const i = process.argv.indexOf('--format');
-  if (i < 0) return 'json';
-  const value = process.argv[i + 1];
+  const fromFlags = cliFlags.get('format')?.at(-1);
+  let value = fromFlags;
+  if (value === undefined) {
+    if (process.argv.includes('-b')) value = 'brief';
+    else {
+      const i = process.argv.indexOf('--format');
+      if (i >= 0) value = process.argv[i + 1];
+      else if (typeof process.env.ODOO_DC_FORMAT === 'string' && process.env.ODOO_DC_FORMAT.trim() !== '') {
+        value = process.env.ODOO_DC_FORMAT.trim().toLowerCase();
+      } else return 'json';
+    }
+  }
   if (value !== 'brief' && value !== 'json' && value !== 'compact') throw usage('--format must be brief, json or compact');
   return value;
 }
 
-/**
- * Health report: versions, roots, index stats, cache state and blind spots.
- * @param {object} engine - engine facade.
- * @param {Array<object>} roots - discovered roots.
- * @param {string} base - resolved base directory.
- * @returns {Promise<object>} doctor payload.
- */
 async function doctorReport(engine, roots, base, flags = new Map(), installed = null) {
   const workspaceVersions = new Map();
   for (const root of roots) {
@@ -1088,7 +1254,7 @@ async function doctorReport(engine, roots, base, flags = new Map(), installed = 
     if (rows[rows.length - 1].stats.truncated) totals.truncatedRoots += 1;
   }
   const options = engine.state.options;
-  const cache = { dir: options.cacheDir, enabled: options.diskCache === true, files: 0, bytes: 0, viewFiles: 0, viewBytes: 0, pyFiles: 0, pyBytes: 0 };
+  const cache = { dir: options.cacheDir, enabled: options.diskCache === true, files: 0, bytes: 0, viewFiles: 0, viewBytes: 0, pyFiles: 0, pyBytes: 0, secFiles: 0, secBytes: 0, xmlidFiles: 0, xmlidBytes: 0, resultFiles: 0, resultBytes: 0 };
   const pruneDays = Number.parseInt(flags.get('prune-days')?.at(-1) ?? '30', 10);
   const pruneBefore = Date.now() - (Number.isFinite(pruneDays) && pruneDays >= 0 ? pruneDays : 30) * 86_400_000;
   const pruned = { files: 0, bytes: 0 };
@@ -1107,7 +1273,6 @@ async function doctorReport(engine, roots, base, flags = new Map(), installed = 
           pruned.bytes += info.size;
           continue;
         } catch {
-          // a file that cannot be removed is simply kept
         }
       }
       cache.files += 1;
@@ -1115,27 +1280,31 @@ async function doctorReport(engine, roots, base, flags = new Map(), installed = 
       if (name.startsWith('py-')) {
         if (name.endsWith('.bin')) cache.pyFiles += 1;
         cache.pyBytes += info.size;
+      } else if (name.startsWith('sec-')) {
+        if (name.endsWith('.bin')) cache.secFiles += 1;
+        cache.secBytes += info.size;
+      } else if (name.startsWith('xmlid-')) {
+        if (name.endsWith('.bin')) cache.xmlidFiles += 1;
+        cache.xmlidBytes += info.size;
+      } else if (name.startsWith('rs-')) {
+        cache.resultFiles += 1;
+        cache.resultBytes += info.size;
       } else if (name.endsWith('.json')) {
         cache.viewFiles += 1;
         cache.viewBytes += info.size;
       }
     }
   } catch {
-    // No cache directory yet: report the configured path with zero files.
   }
   const warnings = [];
   if (totals.truncatedRoots > 0) warnings.push(`${totals.truncatedRoots} root(s) hit maxFiles; the index is incomplete`);
   if (totals.failed > 0) warnings.push(`${totals.failed} view file(s) failed to parse`);
   if (totals.skippedData > 0) warnings.push(`${totals.skippedData} data/demo XML file(s) are outside the view index; views declared there read as unknown-view`);
   if (!cache.enabled) warnings.push('the disk cache is off; every run rebuilds the index');
-  // G2: install state is optional, but doctor is where a missing filter must be visible.
-  // Probe the optional AST backend so `doctor` answers "will Python mode use ast?"
-  // without building a 30 MB index.
   let pythonIndex = { configured: engine.state.options.pythonAst !== false, bin: engine.state.options.pythonBin, workers: engine.state.options.pythonAstWorkers };
   try {
     pythonIndex = await get(engine, 'action=pybackend');
   } catch {
-    // A probe failure is reported, never fatal.
     pythonIndex = { ...pythonIndex, available: false, reason: 'probe-failed' };
   }
   const installedBlock = installed?.block ?? { source: null, db: null, file: null, count: 0, error: null };
@@ -1145,7 +1314,6 @@ async function doctorReport(engine, roots, base, flags = new Map(), installed = 
   try {
     version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version ?? 'unknown';
   } catch {
-    // a package without a version still reports the console version
   }
   return {
     odooDc: version,
@@ -1162,14 +1330,8 @@ async function doctorReport(engine, roots, base, flags = new Map(), installed = 
   };
 }
 
-/** Not-found error codes: these exit 3 so scripts can tell "absent" from "failed". */
-const NOT_FOUND_CODES = new Set(['unknown-view', 'unknown-model', 'unknown-action', 'unknown-file', 'unknown-field', 'unknown-method', 'unknown-group', 'unknown-root']);
+const NOT_FOUND_CODES = new Set(['unknown-view', 'unknown-model', 'unknown-action', 'unknown-file', 'unknown-field', 'unknown-method', 'unknown-group', 'unknown-root', 'unknown-module']);
 
-/**
- * Merge index-health flags of several root searches.
- * @param {Array<object>} parts - per-root search payloads.
- * @returns {{ indexHealth: { truncated: boolean, failed: number } }} merged health.
- */
 function searchHealth(parts) {
   const failed = parts.reduce((total, part) => total + (part.indexHealth?.failed ?? 0), 0);
   return {
@@ -1180,11 +1342,6 @@ function searchHealth(parts) {
   };
 }
 
-/**
- * Add the schema version and apply `--fields` to one JSON result.
- * @param {object} result - command result.
- * @returns {object} projected result.
- */
 function projectResult(result, keys = []) {
   if (result === null || typeof result !== 'object' || Array.isArray(result)) return result;
   const withSchema = { schemaVersion: 1, ...result };
@@ -1194,29 +1351,25 @@ function projectResult(result, keys = []) {
   return picked;
 }
 
-/** Apply `--no-meta` to a single-command result. */
-function stripMetaForFlags(result) {
-  return process.argv.includes('--no-meta') ? stripMeta(result) : result;
+function wantsNoMeta(flags = cliFlags) {
+  return flags.has('no-meta') || process.argv.includes('--no-meta') || /^(1|true|yes)$/i.test(process.env.ODOO_DC_NO_META ?? '');
 }
 
-/** `--fields` of the current invocation (batch items have their own). */
+function stripMetaForFlags(result) {
+  return wantsNoMeta() ? stripMeta(result) : result;
+}
+
 function cliProjection() {
   const i = process.argv.indexOf('--fields');
   return i < 0 ? [] : projectionKeys(process.argv[i + 1]);
 }
 
-/** Read all of stdin as UTF-8 text. */
 async function readStdin() {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
   return Buffer.concat(chunks).toString('utf8');
 }
 
-/**
- * Parse a batch payload: a JSON array of items, or one JSON object per line.
- * @param {string} text - raw stdin or file contents.
- * @returns {Array<object>} items.
- */
 function parseBatchItems(text) {
   const trimmed = text.trim();
   if (trimmed.length === 0) return [];
@@ -1236,15 +1389,10 @@ function parseBatchItems(text) {
     });
 }
 
-/**
- * Map one batch item to CLI positionals.
- * @param {object} item - `{ action, ... }`.
- * @returns {string[]} command plus positional arguments.
- */
 function batchArgv(item) {
   const action = typeof item.action === 'string' ? item.action.trim() : '';
   if (action.length === 0) throw usage('batch: every item needs an action');
-  if (action === 'build' || item.new === true || item.add === true || isBuilderCommand(action, ['new'])) {
+  if (action === 'build' || action === 'model' || item.new === true || item.add === true || (action === 'module' && (item.name === 'new' || item.module === 'new'))) {
     throw usage(`batch is read-only; "${action}" is a builder command`);
   }
   const argv = [action];
@@ -1253,6 +1401,7 @@ function batchArgv(item) {
   };
   switch (action) {
     case 'roots':
+    case 'doctor':
       break;
     case 'search':
     case 'pysearch':
@@ -1271,12 +1420,32 @@ function batchArgv(item) {
       push(item.xmlId);
       break;
     case 'field':
+    case 'triggers':
       push(item.model);
       push(item.field);
+      break;
+    case 'grep':
+      push(item.q ?? item.query);
+      break;
+    case 'module':
+      push(item.name ?? item.module);
+      break;
+    case 'xmlid':
+      push(item.xmlId ?? item.q ?? item.query);
+      break;
+    case 'routes':
+      push(item.q ?? item.query);
       break;
     case 'pymodel':
     case 'acl':
       push(item.model);
+      break;
+    case 'explain-access':
+      push(item.model);
+      push(item.op);
+      break;
+    case 'lint':
+      push(item.check ?? 'rules');
       break;
     case 'pymethod':
       push(item.model);
@@ -1304,12 +1473,6 @@ function batchArgv(item) {
   return argv;
 }
 
-/**
- * Flags for one batch item; a global `--root` is the default.
- * @param {object} item - batch item.
- * @param {Map<string, string[]>} globals - flags of the batch invocation.
- * @returns {Map<string, string[]>} per-item flags.
- */
 function batchFlags(item, globals) {
   const flags = new Map();
   const add = (key, value) => {
@@ -1325,12 +1488,21 @@ function batchFlags(item, globals) {
   add('max-files', item.maxFiles ?? item['max-files']);
   add('modules', item.modules);
   add('module', item.module);
-  // `module` and `modules` name the same glob list: each command reads the one it documents.
   if (item.modules !== undefined && item.module === undefined) flags.set('module', [...(flags.get('module') ?? []), String(item.modules)]);
   if (item.module !== undefined && item.modules === undefined) flags.set('modules', [...(flags.get('modules') ?? []), String(item.module)]);
   add('threshold', item.threshold);
   add('min-lines', item.minLines ?? item['min-lines']);
   add('min-tokens', item.minTokens ?? item['min-tokens']);
+  add('xpath', item.xpath);
+  add('depth', item.depth);
+  add('in', item.in);
+  add('odoo-version', item.odooVersion ?? item['odoo-version']);
+  if (item.fixed === true) flags.set('fixed', ['1']);
+  if (item.ignoreCase === true || item['ignore-case'] === true) flags.set('ignore-case', ['1']);
+  if (item.pyRefs === true || item['py-refs'] === true) flags.set('py-refs', ['1']);
+  if (item.noRefs === true || item['no-refs'] === true) flags.set('no-refs', ['1']);
+  if (item.chainOnly === true || item['chain-only'] === true) flags.set('chain-only', ['1']);
+  if (item.rules === true) flags.set('rules', ['1']);
   if (item.installedOnly === true || item['installed-only'] === true) flags.set('installed-only', ['1']);
   if (item.all === true) flags.set('all', ['1']);
   if (item.full === true) flags.set('full', ['1']);
@@ -1338,13 +1510,6 @@ function batchFlags(item, globals) {
   return flags;
 }
 
-/**
- * Run many read commands in one process, one NDJSON line per item.
- * @param {object} engine - engine facade.
- * @param {string} base - resolved base directory.
- * @param {Map<string, string[]>} flags - flags of the batch invocation.
- * @returns {Promise<void>} resolves when every line is written.
- */
 async function runBatch(engine, base, flags, installed = null) {
   const file = flags.get('file')?.at(-1);
   let text;
@@ -1360,7 +1525,7 @@ async function runBatch(engine, base, flags, installed = null) {
   const items = parseBatchItems(text);
   const globalBrief = wantsBrief();
   const globalFields = flags.get('fields')?.at(-1);
-  const globalNoMeta = flags.has('no-meta');
+  const globalNoMeta = wantsNoMeta(flags);
   const allowedKeys = new Set(Object.keys(BATCH_SCHEMA.itemKeys));
   let failures = 0;
   for (let index = 0; index < items.length; index += 1) {
@@ -1418,10 +1583,9 @@ async function main() {
   const one = (k) => flags.get(k)?.at(-1);
   const base = resolve(one('base') ?? process.env.ODOO_DC_BASE ?? process.cwd());
   const addons = [...(flags.get('addons') ?? []), ...(process.env.ODOO_DC_ADDONS ?? '').split(':').filter(Boolean)].map((p) => resolve(p));
-  // G2: resolve install state before the engine so every action annotates rows.
   const installed = resolveInstalled(flags);
   const pythonWorkers = Number.parseInt(one('python-ast-workers') ?? '', 10);
-  const engine = createEngine({
+  const engineOptions = {
     base,
     roots: addons,
     diskCache: !flags.has('no-cache'),
@@ -1430,7 +1594,8 @@ async function main() {
     pythonAst: !flags.has('no-python-ast'),
     ...(one('python-bin') !== undefined ? { pythonBin: one('python-bin') } : {}),
     ...(Number.isFinite(pythonWorkers) && pythonWorkers > 0 ? { pythonAstWorkers: pythonWorkers } : {}),
-  });
+  };
+  const engine = createEngine(engineOptions);
   const [cmd, ...args] = pos;
   traceState.command = cmd;
   traceState.args = args;
@@ -1447,10 +1612,23 @@ async function main() {
     return undefined;
   }
   traceState.phase = `cli:run:${cmd}`;
-  return runCommand(engine, base, cmd, args, flags, installed);
+  try {
+    return await runCommand(engine, base, cmd, args, flags, installed);
+  } catch (error) {
+    if (!DATA_FALLBACK.has(cmd) || flags.has('include-data') || !NOT_FOUND_CODES.has(error.code)) throw error;
+    const retry = createEngine({ ...engineOptions, includeData: true });
+    traceState.engine = retry;
+    const out = await runCommand(retry, base, cmd, args, flags, installed);
+    const result = out.result !== null && typeof out.result === 'object' && !Array.isArray(out.result) ? out.result : null;
+    if (result !== null) {
+      result.warnings = [...(Array.isArray(result.warnings) ? result.warnings : []), 'found only after indexing data/demo XML files (--include-data); this lookup retried automatically'];
+    }
+    return out;
+  }
 }
 
-/** Short/qualified group id match for the acl filters. */
+const DATA_FALLBACK = new Set(['view', 'compose', 'related', 'impact']);
+
 function groupMatches(xmlId, needle) {
   if (!needle) return true;
   const value = String(xmlId ?? '').toLowerCase();
@@ -1458,9 +1636,9 @@ function groupMatches(xmlId, needle) {
   return value === wanted || value.endsWith(`.${wanted}`) || value.includes(wanted);
 }
 
-/** Keep only ACL rows that match --group / --granted-to / --perm (omitted filters keep everything). */
-function filterModelTrace(trace, one) {
+function filterModelTrace(trace, one, rulesOnly = false) {
   if (trace === null || typeof trace !== 'object' || !Array.isArray(trace.groups)) return trace;
+  if (rulesOnly) return { ...trace, groups: [], used: [], fieldGroups: [], rulesOnly: true };
   const group = one('group');
   const grantedTo = one('granted-to');
   const perm = String(one('perm') ?? '').toLowerCase().replace(/[^rwcu]/g, '');
@@ -1477,22 +1655,9 @@ function filterModelTrace(trace, one) {
   return { ...trace, groups, filters: { group: group ?? null, grantedTo: grantedTo ?? null, perm: perm || null } };
 }
 
-/**
- * Execute one read command against an existing engine.
- * @param {object} engine - engine facade.
- * @param {string} base - resolved base directory (builder version detection).
- * @param {string} cmd - command name.
- * @param {string[]} args - positional arguments.
- * @param {Map<string, string[]>} flags - parsed flags.
- * @param {{ block: object|null, warning: string|null }|null} installed - G2 resolution to report.
- * @returns {Promise<object>} `{ cmd, result }` (plus `builder` for builder commands).
- */
 async function runCommand(engine, base, cmd, args, flags, installed = null) {
   const one = (k) => flags.get(k)?.at(-1);
-  // Validate the command before roots discovery: a typo is a usage error (exit 2),
-  // not "no addons root" (exit 1), even when run outside an Odoo workspace.
   if (!COMMANDS.has(cmd) && !isBuilderCommand(cmd, args)) throw usage(`unknown command ${cmd}`);
-  // G2: one facade carries --installed-only into every read (also per batch item).
   if (flags.has('installed-only')) engine = withOnlyInstalled(engine);
 
   const rootsPayload = await get(engine, 'action=roots');
@@ -1515,7 +1680,6 @@ async function runCommand(engine, base, cmd, args, flags, installed = null) {
   const refresh = flags.has('refresh') ? '&refresh=1' : '';
   const need = (n, what) => { if (args.length < n) throw usage(`${cmd} needs ${what}`); };
   const limit = one('limit') === undefined ? '' : `&limit=${enc(one('limit'))}`;
-  // Lookup commands try roots in order; an explicit --root (not "all") pins a single root.
   const lookup = want !== undefined && want !== 'all' ? [picked] : roots;
   const scopeParam = one('scope') === 'root' ? '&scope=root' : '';
   const qp = (key, value) => (value === undefined || value === '' ? '' : `&${key}=${enc(String(value))}`);
@@ -1538,9 +1702,6 @@ async function runCommand(engine, base, cmd, args, flags, installed = null) {
         for (const root of roots) parts.push(await searchRoot(engine, roots, root, query, one('type'), refresh));
         return wrap({ ...searchHealth(parts), items: parts.flatMap((p) => p.items ?? []), truncated: parts.some((p) => p.truncated), roots: roots.map((x) => x.label) });
       }
-      // No --root: the workspace is the scope (every addons directory of it), so a
-      // hit in one collection cannot hide a better hit in another. --root <text>
-      // pins one collection and --scope root asks for the old single-root answer.
       const workspaceScope = want === undefined && one('scope') !== 'root' ? '&scope=workspace' : '';
       return wrap(await searchRoot(engine, roots, picked, query, one('type'), refresh, workspaceScope));
     }
@@ -1552,7 +1713,8 @@ async function runCommand(engine, base, cmd, args, flags, installed = null) {
     }
     case 'compose': {
       need(1, '<xmlId>');
-      const { root, value } = await firstRootWith(lookup, `view ${args[0]}`, (x) => get(engine, `action=compose&root=${enc(x.id)}&xmlId=${enc(args[0])}&mode=${flags.has('all') ? 'all' : 'chain'}`));
+      const xpathParam = one('xpath') ? `&xpath=${enc(one('xpath'))}` : '';
+      const { root, value } = await firstRootWith(lookup, `view ${args[0]}`, (x) => get(engine, `action=compose&root=${enc(x.id)}&xmlId=${enc(args[0])}&mode=${flags.has('all') ? 'all' : 'chain'}${xpathParam}`));
       return wrap({ rootUsed: root.label, ...slimCompose(value, flags.has('full')) });
     }
     case 'related': {
@@ -1568,7 +1730,6 @@ async function runCommand(engine, base, cmd, args, flags, installed = null) {
     case 'impact': need(1, '<xmlId>'); return wrap(await impact(engine, lookup, args[0]));
     case 'actions': {
       const query = args.join(' ');
-      // Same workspace default as `search`; `--root all` merges every root.
       const scopeParam = want === undefined && one('scope') !== 'root' ? '&scope=workspace' : '';
       const fetchActions = (target) => get(engine, `action=actions&root=${enc(target.id)}&q=${enc(query)}${one('model') ? `&model=${enc(one('model'))}` : ''}${scopeParam}${limit}`);
       if (want === 'all') {
@@ -1585,6 +1746,35 @@ async function runCommand(engine, base, cmd, args, flags, installed = null) {
       return wrap({ rootUsed: root.label, ...value });
     }
     case 'field': need(2, '<model> <field>'); return wrap(await fieldReport(engine, roots, args[0], args[1], flags));
+    case 'triggers': {
+      need(2, '<model> <field>');
+      const depthVal = one('depth');
+      if (depthVal !== undefined) {
+        const parsed = Number.parseInt(depthVal, 10);
+        if (!/^\d+$/.test(depthVal.trim()) || !Number.isFinite(parsed) || parsed < 1 || parsed > 6) {
+          throw usage(`--depth must be an integer between 1 and 6 (got "${depthVal}")`);
+        }
+      }
+      return wrap(await get(engine, `action=triggers&${r}&model=${enc(args[0])}&field=${enc(args[1])}${qp('depth', depthVal)}${qp('module', one('module'))}${limit}${scopeParam}${refresh}`));
+    }
+    case 'grep': {
+      need(1, '<pattern>');
+      const pattern = args.join(' ');
+      return wrap(await get(engine, `action=grep&${r}&q=${enc(pattern)}${qp('in', one('in'))}${qp('module', one('module'))}${qp('model', one('model'))}${flags.has('fixed') ? '&fixed=1' : ''}${flags.has('ignore-case') ? '&ignoreCase=1' : ''}${limit}${scopeParam}`));
+    }
+    case 'module': {
+      need(1, '<name>');
+      return wrap(await get(engine, `action=modinfo&${r}&module=${enc(args[0])}${scopeParam}${refresh}`));
+    }
+    case 'xmlid': {
+      need(1, '<id-or-query>');
+      const query = args.join(' ');
+      return wrap(await get(engine, `action=xmlid&${r}&q=${enc(query)}${qp('model', one('model'))}${qp('module', one('module'))}${flags.has('py-refs') ? '&pyRefs=1' : ''}${flags.has('no-refs') ? '&refs=0' : ''}${limit}${scopeParam}${refresh}`));
+    }
+    case 'routes': {
+      const query = args.join(' ').trim();
+      return wrap(await get(engine, `action=routes&${r}${qp('q', query)}${qp('type', one('type'))}${qp('module', one('module'))}${limit}${scopeParam}${refresh}`));
+    }
     case 'pysearch': {
       need(1, '<query>');
       const query = args.join(' ');
@@ -1608,7 +1798,7 @@ async function runCommand(engine, base, cmd, args, flags, installed = null) {
       const payload = await get(engine, `action=pymodel&${r}&model=${enc(args[0])}${scopeParam}`);
       return wrap(filterPymodel(payload, one('module')));
     }
-    case 'pymethod': need(2, '<model> <name>'); return wrap(await get(engine, `action=pymethod&${r}&model=${enc(args[0])}&name=${enc(args[1])}${one('step') ? `&step=${enc(one('step'))}` : ''}`));
+    case 'pymethod': need(2, '<model> <name>'); return wrap(await get(engine, `action=pymethod&${r}&model=${enc(args[0])}&name=${enc(args[1])}${one('step') ? `&step=${enc(one('step'))}` : ''}${flags.has('chain-only') ? '&chainOnly=1' : ''}`));
     case 'errors': {
       const query = args.join(' ').trim();
       return wrap(await get(engine, `action=errsearch&${r}${qp('q', query)}${qp('type', one('type'))}${qp('model', one('model'))}${limit}${scopeParam}`));
@@ -1630,32 +1820,57 @@ async function runCommand(engine, base, cmd, args, flags, installed = null) {
     case 'acl': {
       need(1, '<model>');
       const trace = await get(engine, `action=sectrace&${r}&kind=model&id=${enc(args[0])}${scopeParam}${refresh}`);
-      return wrap(filterModelTrace(trace, one));
+      return wrap(filterModelTrace(trace, one, flags.has('rules')));
     }
+    case 'explain-access': need(1, '<model> [read|write|create|unlink]'); return wrap(await explainAccess(engine, picked, scopeParam, refresh, args[0], args[1]));
+    case 'lint': {
+      const check = (args[0] ?? '').trim().toLowerCase();
+      const valid = new Set(['rules', 'super', 'depends', 'acl', 'xpaths', 'version', 'all']);
+      if (!valid.has(check)) throw usage('lint supports: rules | super | depends | acl | xpaths | version | all');
+      const detectedVer = one('odoo-version') ?? detectWorkspaceVersion(picked.workspace || base) ?? '';
+      if (check === 'rules') {
+        const res = await lintRules(engine, picked, scopeParam, one('model'));
+        return wrap({ check: 'rules', ...res });
+      }
+      if (check === 'all') {
+        const parts = {};
+        const findings = [];
+        const warnings = [];
+        let checked = 0;
+        const rRules = await lintRules(engine, picked, scopeParam, one('model'));
+        parts.rules = rRules.findings.length;
+        checked += rRules.checked;
+        findings.push(...rRules.findings.map((f) => ({ check: 'rules', ...f })));
+        warnings.push(...rRules.warnings);
+        for (const sub of ['super', 'depends', 'acl', 'xpaths', 'version']) {
+          const res = await get(engine, `action=lint&${r}&check=${sub}${qp('module', one('module'))}${qp('model', one('model'))}${qp('odooVersion', detectedVer)}${limit}${scopeParam}`);
+          parts[sub] = (res.findings ?? []).length;
+          checked += res.checked ?? 0;
+          findings.push(...(res.findings ?? []));
+          for (const w of res.warnings ?? []) if (!warnings.includes(w)) warnings.push(w);
+        }
+        return wrap({ check: 'all', checked, summary: parts, total: findings.length, findings, warnings });
+      }
+      return wrap(await get(engine, `action=lint&${r}&check=${enc(check)}${qp('module', one('module'))}${qp('model', one('model'))}${qp('odooVersion', detectedVer)}${limit}${scopeParam}`));
+    }
+    case 'test-cmd': need(1, '<module>'); return wrap(testCommand(base, args[0], one('db') ?? process.env.ODOO_DC_DB));
     case 'gate': need(1, '<xmlId>'); return wrap(await get(engine, `action=sectrace&${r}&kind=artifact&id=${enc(args[0])}${scopeParam}${refresh}`));
     case 'get': need(1, '"<query string>"'); return wrap(await get(engine, `${args[0].includes('root=') ? '' : `${r}&`}${args[0]}`));
     default: throw usage(`unknown command ${cmd}`);
   }
 }
 
-/** @returns {string|undefined} value of --out, if given. */
 function outPath() {
   const i = process.argv.indexOf('--out');
   return i > 0 ? process.argv[i + 1] : undefined;
 }
 
-/** @returns {boolean} true when `--format brief` was given. */
 function wantsBrief() {
   return formatChoice() === 'brief';
 }
 
-/** Flags of the current invocation; the brief renderer needs `--limit`/`--module`. */
 let cliFlags = new Map();
 
-/**
- * What the failure trace can report: the command, its inputs, the pipeline
- * stage it reached, and the backend that was in use. Filled in by `main`.
- */
 const traceState = {
   startedAt: Date.now(),
   command: null,
@@ -1666,7 +1881,6 @@ const traceState = {
   installed: null,
 };
 
-/** Snapshot the backend diagnostics of the engine, when it was created. */
 function backendSnapshot() {
   const state = traceState.engine?.state;
   if (state === undefined || state === null) return null;
@@ -1679,7 +1893,6 @@ function backendSnapshot() {
   };
 }
 
-/** Root labels of the current engine, when it exists. */
 function rootLabels() {
   try {
     return (traceState.engine?.roots() ?? []).map((root) => root.label ?? root.path);
@@ -1688,14 +1901,12 @@ function rootLabels() {
   }
 }
 
-/** Warnings collected before the failure: install state first. */
 function traceWarnings() {
   const out = [];
   if (traceState.installed?.warning) out.push(traceState.installed.warning);
   return out;
 }
 
-// A closed pipe (`| head`) is the reader's choice, not a failure.
 process.stdout.on('error', (error) => {
   if (error.code === 'EPIPE') process.exit(0);
   throw error;
@@ -1704,7 +1915,17 @@ process.stdout.on('error', (error) => {
 main().then((out) => {
   if (out === undefined) return;
   const format = formatChoice();
-  const brief = format === 'brief' ? (out.builder ? builderBrief(out.result) : toBrief(out.cmd, out.result, cliFlags)) : null;
+  let brief = format === 'brief' ? (out.builder ? builderBrief(out.result) : toBrief(out.cmd, out.result, cliFlags)) : null;
+  const maxLines = Number.parseInt(cliFlags.get('max-lines')?.at(-1) ?? '', 10);
+  if (brief !== null && Number.isFinite(maxLines) && maxLines > 0) {
+    const all = brief.replace(/\n$/, '').split('\n');
+    if (all.length > maxLines) brief = `${all.slice(0, maxLines).join('\n')}\n... ${all.length - maxLines} more line(s); raise --max-lines\n`;
+  }
+  const elapsedLine = `# elapsed ${Date.now() - traceState.startedAt} ms`;
+  if (cliFlags.has('timing')) {
+    if (brief !== null) brief += `${elapsedLine}\n`;
+    else process.stderr.write(`${elapsedLine}\n`);
+  }
   const projected = projectResult(out.builder ? out.result : stripMetaForFlags(out.result), out.builder ? [] : cliProjection());
   const text = brief ?? (format === 'compact' ? `${JSON.stringify(projected)}\n` : `${JSON.stringify(projected, null, 2)}\n`);
   const target = outPath();
@@ -1713,9 +1934,6 @@ main().then((out) => {
     process.stdout.write(`${JSON.stringify({ wrote: target, bytes: text.length })}\n`);
   } else process.stdout.write(text);
 }).catch((error) => {
-  // `--trace` / ODOO_DC_TRACE=1 adds one `trace` object; ODOO_DC_TRACE_FILE
-  // appends every failure as one JSON line. Neither changes the error contract
-  // or the exit code, and a broken trace file never hides the original error.
   const traceWanted = cliFlags.has('trace') || /^(1|true|yes)$/i.test(process.env.ODOO_DC_TRACE ?? '');
   const traceFile = typeof process.env.ODOO_DC_TRACE_FILE === 'string' ? process.env.ODOO_DC_TRACE_FILE : '';
   const payload = { error: error.code ?? 'failed', message: error.message, status: error.status, ...(error.details ?? {}) };
@@ -1735,7 +1953,6 @@ main().then((out) => {
       try {
         appendFileSync(traceFile, formatTraceLine(trace));
       } catch {
-        // A trace file that cannot be written must not replace the real error.
       }
     }
     if (traceWanted) payload.trace = trace;
