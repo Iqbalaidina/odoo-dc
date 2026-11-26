@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "scope": [
+    "lib",
+    "cli",
+    "python",
+    "scripts",
+    "test"
+  ],
+  "includePythonDocstrings": true,
+  "budgets": {}
+}
